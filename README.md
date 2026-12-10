@@ -1,0 +1,216 @@
+# adc: agentic development event collector
+
+`adc` records agentic development events (facts, gates, reports, decisions and sessions) in a local outbox, then ships them to JSONL files, an HTTP endpoint, or later a broker. It implements the [event collector proposal](https://github.com/ako/RoosterV2/blob/claude/awesome-franklin-g00lwq/docs/proposals/event-collector.md).
+
+- **Producers write one thing.** `adc emit` (or the Go library) wraps a payload in a CloudEvents 1.0 envelope, adds provenance, and fsyncs it to `.adc/outbox`. It never touches the network.
+- **Shipping is separate.** `adc ship` delivers to every configured sink and keeps a separate offset for each one, so a broken sink delays only itself. Delivery is at-least-once, and every event has a stable ULID `id` for dedupe.
+- **Single binary.** No services are required. The only dependency is a TOML parser.
+
+## Status
+
+| Proposal phase | State |
+| --- | --- |
+| 1. Outbox and file sink | Done: envelope, ULIDs, segments, `emit`, `ship`, `status`, `import`, `replay`, `validate`, `tail`, redaction |
+| 2. HTTP sink | Done: batching, backoff, `Retry-After`, per-sink offsets, HMAC, dead letters, and a reference receiver (`adc receive`) |
+| 3. Producers | Not started; see [Integrations](#integrations) for the intended calls |
+| 4. Kafka sink | Config is accepted and validated; shipping to Kafka returns "not available yet" |
+
+Both executable exit checks have tests. Phase 1 (`TestPhase1ExitCriteria`): a re-import adds 0 events, and `facts/events.jsonl` stays byte-identical. Phase 2 (`TestReceiverKilledMidRun`): the receiver dies mid-batch and restarts, and every event is stored exactly once.
+
+## Install
+
+```sh
+go install github.com/ako/mxadec/cmd/adc@latest
+```
+
+Or build from a checkout with `go build -o adc ./cmd/adc`. It needs Go 1.24 or later and runs on Linux, macOS and Windows.
+
+## Quick start
+
+```sh
+adc init                                  # writes .adc.toml (source from the git remote) and ignores .adc/
+adc emit gate.passed --subject verify --data '{"kind":"verify","errors":0}'
+adc ship --once                           # deliver to every sink, then exit
+adc status
+```
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `adc emit <type> [--subject ID] [--data JSON\|@file\|@-]` | Appends one event. Short types get the `dev.adc.` prefix. It prints the event id (`--print` prints the whole envelope). It does nothing when there is no `.adc.toml` or `ADC_DISABLED=1` is set. |
+| `adc ship [--sink NAME] [--once]` | Ships unshipped events. Without `--once` it retries with backoff until every sink is caught up (`--max-wait` caps how long). It exits 1 if a sink is still failing. If a daemon already holds the ship lock, it exits 0 and leaves the work to the daemon. |
+| `adc daemon [--poll 1s]` | Ships continuously. Each sink backs off on its own: 1 s, 2 s, 4 s and so on, up to 1 hour, or longer if the receiver sends `Retry-After`. |
+| `adc status [--json]` | Per sink: offset, events waiting, shipped, dead-lettered, last error, next retry. |
+| `adc replay --sink NAME --from <id\|time\|start\|seq:N>` | Rewinds one sink so it resends history, for example to fill a new lake. |
+| `adc import <file\|->` | Wraps an existing log. `facts.py` lines get ids derived from their content; CloudEvents lines keep their own id. A second run adds nothing. |
+| `adc validate [file\|-] [--strict]` | With no file, checks `.adc.toml` (including inline secrets) and every outbox event. With a file, checks each JSONL envelope. |
+| `adc tail [--type fact.*] [-n 10] [--follow=false] [--format short]` | Prints outbox events as they arrive. |
+| `adc receive --out lake.jsonl [--auth env:VAR] [--hmac env:VAR]` | Runs the reference HTTP receiver. |
+| `adc init [--source URI]` | Writes a starter config. |
+
+Flags may come before or after positional arguments.
+
+## Configuration
+
+`.adc.toml` lives at the repository root and is committed. `adc` finds it by searching upward from the working directory; `--config` or `ADC_CONFIG` overrides the search. Keep secrets out of this file: `auth` and `hmac` name environment variables, and loading fails if a value looks like a token or key.
+
+```toml
+[project]
+source = "adc://github.com/ako/roosterv2"   # stable across clones
+classification = "internal"                  # public | internal | confidential (default internal)
+
+[outbox]
+path = ".adc/outbox"          # git-ignored
+retain_days = 30              # shipped segments are deleted after this
+# segment_max_bytes = 8388608
+
+[redact]
+fields = ["phone"]            # added to the built-in deny-list (email, token, password, ...)
+# scan = true                 # secret and email scanner over all string values
+
+[[sink]]
+name = "repo-log"
+kind = "file"
+path = "facts/events.jsonl"
+format = "data-only"          # write data alone, byte for byte (default: envelope)
+# types = ["fact.*", "assumption.*"]
+# max_classification = "confidential"   # file default; other sinks default to internal
+
+[[sink]]
+name = "lake"
+kind = "http"
+url = "https://events.example.org/v1/events"
+batch = 100
+auth = "env:ADC_HTTP_TOKEN"   # sent as Authorization: Bearer
+hmac = "env:ADC_HMAC_KEY"     # X-Adc-Signature: sha256=<hex of the body>
+# timeout_s = 30
+# allow_http = false          # plain http is refused except for loopback hosts
+
+[[sink]]
+name = "kafka"
+kind = "kafka"
+brokers = ["broker-1:9092"]
+topic = "adc.events"
+key = "source"
+enabled = false
+```
+
+Environment variables:
+
+| Variable | Effect |
+| --- | --- |
+| `ADC_SINKS=repo-log,lake` | Ship only these sinks, including ones the file disables |
+| `ADC_DISABLED=1` | `emit` does nothing |
+| `ADC_SESSION` | Session id; by default it comes from `CLAUDE_CODE_SESSION_ID` |
+| `ADC_ACTOR` | Actor; by default `agent` inside Claude Code (`CLAUDECODE=1`), otherwise `human:<login>` |
+| `ADC_COMMIT` | Commit; by default `git rev-parse --short HEAD` |
+| `ADC_TOOL` | Producer and version, placed before `adc/<version>` in `adctool` |
+
+## Event envelope
+
+```json
+{"specversion":"1.0","id":"01JF3K7Q9X2M4T8VYB6N0RZC5D","source":"adc://github.com/ako/roosterv2",
+ "type":"dev.adc.assumption.rejected","subject":"ASM-015","time":"2026-12-10T14:03:22Z",
+ "dataschema":"adc://schema/fact/1","datacontenttype":"application/json",
+ "adcsession":"session_011oK82r","adcactor":"agent","adccommit":"671364f",
+ "adctool":"facts.py/2.1 adc/0.1.0","adcclassification":"internal","adcseq":412,
+ "data":{"because":"QR must refresh every 30 s"}}
+```
+
+- `data` bytes are kept exactly as the producer gave them. Only redaction, or a payload that spans several lines, re-encodes it.
+- `adcseq` is assigned by the outbox: per source, gap-free and increasing.
+- `adcredacted: true` marks an event whose data was masked at emit time.
+- `adcclassification` carries the project label. A sink skips events above its `max_classification`.
+- Unknown attributes pass through untouched.
+
+## Delivery
+
+| Property | How |
+| --- | --- |
+| No loss | `emit` fsyncs the outbox segment before returning. A torn last line from a crash is ignored, then repaired on the next append. |
+| At-least-once | A sink's offset (`.adc/state/<sink>.json`) moves only after the sink acknowledges. |
+| Dedupe | The `id` is set once. The reference receiver acknowledges duplicates without storing them again. |
+| Ordering | One outbox per source, and `adcseq` is gap-free. |
+| Backpressure | 408, 425, 429, 5xx and network errors pause only that sink. |
+| Poison events | An event a sink rejects (4xx or 207) three times moves to `.adc/dead/<sink>.jsonl`. If a whole batch is rejected, its events are retried one at a time to find which one is bad. |
+| Retention | `ship` deletes segments that every enabled sink has shipped and that are older than `retain_days`. |
+
+### HTTP sink contract
+
+The sink sends `POST <url>` with `Content-Type: application/cloudevents-batch+json` and a JSON array of envelopes. The receiver answers:
+
+- **2xx**: all events are stored, including ones it already had.
+- **207**: some events were refused. The body names them, `{"rejected":[{"id":"…","reason":"…"}]}`; a plain array of ids also works. Every other event counts as stored.
+- **408, 425, 429, 5xx**: retry later. `Retry-After` is honoured.
+- **Any other 4xx**: the batch is rejected.
+
+`adc receive` implements this contract. It checks the bearer token and the HMAC, validates each envelope, drops ids it has already stored (also after a restart), and appends to a JSONL file that `duckgraphlake` can read.
+
+## Integrations
+
+### `facts.py`
+
+Swap the direct append in `tools/facts.py` for an emit. Keep the old line as `data`, so the `repo-log` data-only sink writes the file exactly as before:
+
+```python
+KIND_TO_TYPE = {"add": "fact.added", "set": "fact.changed", "link": "fact.linked",
+                "unlink": "fact.unlinked", "reject": "assumption.rejected", "confirm": "assumption.confirmed"}
+
+def event(kind, fid, data):
+    at = now()
+    line = json.dumps({"at": at, "event": kind, "id": fid, "data": data}, ensure_ascii=False)
+    if shutil.which("adc") and os.path.exists(".adc.toml"):
+        subprocess.run(["adc", "emit", KIND_TO_TYPE.get(kind, kind if "." in kind else "fact." + kind),
+                        "--subject", fid, "--time", at, "--data", line, "--tool", "facts.py/2.1"],
+                       check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["adc", "ship", "--once", "--quiet"])
+    else:
+        with open(EVENTS, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+```
+
+Before switching, run `adc import facts/events.jsonl` once. That loads the history into the outbox and moves the `repo-log` sink past it, so no line is written twice.
+
+### Claude Code hooks
+
+In `.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{"hooks": [{"type": "command", "command": "adc emit session.started --data @- >/dev/null && adc ship --once --quiet || true"}]}],
+    "Stop":         [{"hooks": [{"type": "command", "command": "adc emit session.ended --data @- >/dev/null && adc ship --once --quiet || true"}]}]
+  }
+}
+```
+
+The hook's JSON input (session id, cwd, …) becomes the event's `data`.
+
+### Go library
+
+```go
+c, err := adc.Open(".", "")          // disabled (no-op) when there is no .adc.toml
+e, err := c.Emit("gate.passed", map[string]any{"kind": "verify", "errors": 0},
+    adc.Options{Subject: "verify", Tool: "mxcli/0.30"})
+```
+
+## Layout
+
+| Package | Role |
+| --- | --- |
+| `event` | Envelope, ULIDs, validation |
+| `config` | `.adc.toml` loading, defaults, secret check |
+| `redact` | Field deny-list and secret scanner |
+| `outbox` | Segmented, fsync'd, append-only store |
+| `sink` | File and HTTP sinks |
+| `ship` | Per-sink offsets, backoff, dead letters, replay, status |
+| `receiver` | Reference HTTP receiver |
+| `adc` | Producer library: emit, import |
+| `internal/cli`, `cmd/adc` | The command line |
+
+## Open questions from the proposal: what this code assumes
+
+- **Default classification** is `internal`. Shipping is never refused for a missing label.
+- **Session id outside Claude Code**: set `ADC_SESSION` (for CI, the run id is a good choice). Otherwise it is left empty.
+- **Kafka** waits for phase 4. Use HTTP first, as the proposal recommends.

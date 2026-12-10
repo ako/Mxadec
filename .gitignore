@@ -1,0 +1,5 @@
+/adc
+/adc.exe
+/dist/
+# adc outbox and shipping state
+.adc/

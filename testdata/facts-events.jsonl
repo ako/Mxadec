@@ -1,0 +1,7 @@
+{"at": "2026-12-09T20:54:26+00:00", "event": "add", "id": "SRC-001", "data": {"id": "SRC-001", "type": "source", "title": "Kick-off deck – app set-up & prototype", "status": "active", "links": [], "source": "upload:deck.pdf"}}
+{"at": "2026-12-09T20:54:26+00:00", "event": "add", "id": "PER-001", "data": {"id": "PER-001", "type": "persona", "title": "Medewerker", "status": "active", "links": [{"rel": "derived_from", "to": "SRC-001"}], "body": "Ziet rooster <en> ruilt diensten"}}
+{"at": "2026-12-09T21:02:10+00:00", "event": "link", "id": "PER-001", "data": {"rel": "relates_to", "to": "SRC-001"}}
+{"at": "2026-12-09T21:02:10+00:00", "event": "link", "id": "PER-001", "data": {"rel": "relates_to", "to": "SRC-001"}}
+{"at": "2026-12-10T09:15:00+00:00", "event": "set", "id": "PER-001", "data": {"status": "confirmed"}}
+{"at": "2026-12-10T10:00:00+00:00", "event": "unlink", "id": "PER-001", "data": {"rel": "relates_to", "to": "SRC-001"}}
+{"at": "2026-12-10T11:30:00+00:00", "event": "assumption.confirmed", "id": "ASM-002", "data": {"by": "product owner"}}
