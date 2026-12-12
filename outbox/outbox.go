@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/ako/mxadec/event"
+	"github.com/ako/mxadec/internal/ids"
 	"github.com/ako/mxadec/internal/lock"
 )
 
@@ -30,6 +31,10 @@ const segExt = ".jsonl"
 type Outbox struct {
 	Dir             string
 	SegmentMaxBytes int64
+	// Stream is the outbox's random id, created with the outbox. Sequence
+	// numbers are unique and gap-free within one stream; every appended
+	// event carries it as adcstream.
+	Stream string
 }
 
 // Open returns the outbox at dir, creating it if needed.
@@ -40,7 +45,11 @@ func Open(dir string, segmentMaxBytes int64) (*Outbox, error) {
 	if segmentMaxBytes <= 0 {
 		segmentMaxBytes = 8 << 20
 	}
-	return &Outbox{Dir: dir, SegmentMaxBytes: segmentMaxBytes}, nil
+	stream, err := ids.ReadOrCreate(filepath.Join(dir, "stream"))
+	if err != nil {
+		return nil, fmt.Errorf("outbox stream id: %w", err)
+	}
+	return &Outbox{Dir: dir, SegmentMaxBytes: segmentMaxBytes, Stream: stream}, nil
 }
 
 // Segment describes one segment file.
@@ -119,7 +128,7 @@ func (o *Outbox) FirstSeq() (int64, error) {
 
 func (o *Outbox) lockPath() string { return filepath.Join(o.Dir, ".lock") }
 
-// Append assigns sequence numbers to the events and writes them durably:
+// Append assigns sequence numbers and the stream id to the events and writes them durably:
 // the call returns only after the data is fsync'd.
 func (o *Outbox) Append(evs ...*event.Event) error {
 	if len(evs) == 0 {
@@ -165,6 +174,7 @@ func (o *Outbox) Append(evs ...*event.Event) error {
 	for _, e := range evs {
 		last++
 		e.Seq = last
+		e.Stream = o.Stream
 		b, err := e.MarshalJSON()
 		if err != nil {
 			return fmt.Errorf("event %s: %w", e.ID, err)

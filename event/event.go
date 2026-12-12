@@ -35,7 +35,10 @@ type Event struct {
 	Actor          string // adcactor
 	Commit         string // adccommit
 	Tool           string // adctool
-	Seq            int64  // adcseq, assigned by the outbox
+	Seq            int64  // adcseq, assigned by the outbox; ordered within Stream
+	Stream         string // adcstream, the outbox that assigned Seq
+	Branch         string // adcbranch, git branch at emit time
+	Worktree       string // adcworktree, random id of the emitting worktree
 	Redacted       bool   // adcredacted
 	Classification string // adcclassification
 
@@ -50,6 +53,7 @@ var known = map[string]bool{
 	"time": true, "dataschema": true, "datacontenttype": true, "data": true,
 	"adcsession": true, "adcactor": true, "adccommit": true, "adctool": true,
 	"adcseq": true, "adcredacted": true, "adcclassification": true,
+	"adcstream": true, "adcbranch": true, "adcworktree": true,
 }
 
 // MarshalJSON writes the envelope with attributes in a fixed order and data
@@ -88,8 +92,9 @@ func (e *Event) MarshalJSON() ([]byte, error) {
 	}
 	for _, kv := range [][2]string{
 		{"dataschema", e.DataSchema}, {"datacontenttype", e.DataContentType},
-		{"adcsession", e.Session}, {"adcactor", e.Actor}, {"adccommit", e.Commit},
-		{"adctool", e.Tool}, {"adcclassification", e.Classification},
+		{"adcsession", e.Session}, {"adcactor", e.Actor}, {"adcbranch", e.Branch},
+		{"adccommit", e.Commit}, {"adctool", e.Tool}, {"adcclassification", e.Classification},
+		{"adcworktree", e.Worktree}, {"adcstream", e.Stream},
 	} {
 		if err := str(kv[0], kv[1]); err != nil {
 			return nil, err
@@ -153,6 +158,9 @@ func (e *Event) UnmarshalJSON(p []byte) error {
 	get("adccommit", &e.Commit)
 	get("adctool", &e.Tool)
 	get("adcclassification", &e.Classification)
+	get("adcstream", &e.Stream)
+	get("adcbranch", &e.Branch)
+	get("adcworktree", &e.Worktree)
 	var ts string
 	get("time", &ts)
 	if err != nil {
@@ -227,6 +235,10 @@ func DefaultDataSchema(t string) string {
 	}
 	return "adc://schema/" + f + "/1"
 }
+
+// StreamKey identifies the sequence an event's adcseq belongs to:
+// source and stream. Order and gap checks apply within one key.
+func (e *Event) StreamKey() string { return e.Source + " " + e.Stream }
 
 // GlobalID returns the cross-project id of the event's subject,
 // for example adc://github.com/ako/roosterv2#SLC-005.

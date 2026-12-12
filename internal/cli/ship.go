@@ -75,6 +75,12 @@ func cmdShip(env Env, args []string) error {
 // report prints one line per sink and counts failures.
 func report(env Env, res []ship.Result, quiet bool) (failed, retryable int) {
 	for _, r := range res {
+		if r.Busy {
+			if !quiet {
+				fmt.Fprintf(env.Stdout, "%s: left to the shipper already running\n", r.Sink)
+			}
+			continue
+		}
 		if r.Err != nil {
 			failed++
 			if !r.Fatal {
@@ -160,13 +166,25 @@ func cmdStatus(env Env, args []string) error {
 		enc.SetIndent("", "  ")
 		return enc.Encode(st)
 	}
-	fmt.Fprintf(env.Stdout, "source  %s\noutbox  %s (seq %d-%d, %d segments)\n", st.Source, st.Outbox, st.FirstSeq, st.LastSeq, st.Segments)
+	shared := "this worktree only"
+	if st.Shared {
+		shared = "shared by all worktrees of this clone"
+	}
+	branch := st.Branch
+	if branch == "" {
+		branch = "(detached)"
+	}
+	fmt.Fprintf(env.Stdout, "source    %s\noutbox    %s\n          %s; stream %s, seq %d-%d, %d segments\nworktree  %s on %s\n",
+		st.Source, st.Outbox, shared, st.Stream, st.FirstSeq, st.LastSeq, st.Segments, st.Worktree, branch)
+	if others := len(st.Worktrees); others > 1 {
+		fmt.Fprintf(env.Stdout, "          %d worktrees ship from this outbox\n", others)
+	}
 	if st.ShipLocked {
-		fmt.Fprintln(env.Stdout, "a shipper or daemon is running")
+		fmt.Fprintln(env.Stdout, "a shipper or daemon is serving the clone-wide sinks")
 	}
 	fmt.Fprintln(env.Stdout)
 	w := newTab(env.Stdout)
-	fmt.Fprintln(w, "SINK\tKIND\tON\tOFFSET\tWAITING\tSHIPPED\tDEAD\tLAST SHIPPED\tLAST ERROR")
+	fmt.Fprintln(w, "SINK\tKIND\tSCOPE\tON\tOFFSET\tWAITING\tSHIPPED\tDEAD\tLAST SHIPPED\tLAST ERROR")
 	for _, s := range st.Sinks {
 		on := "yes"
 		if !s.Enabled {
@@ -183,9 +201,19 @@ func cmdStatus(env Env, args []string) error {
 				lastErr += "; next try " + ago(s.NextAttempt)
 			}
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%d\t%d\t%d\t%s\t%s\n", s.Name, s.Kind, on, s.Offset, s.Waiting, s.Shipped, s.Dead, ago(s.LastShippedAt), lastErr)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%s\t%s\n", s.Name, s.Kind, s.Scope, on, s.Offset, s.Waiting, s.Shipped, s.Dead, ago(s.LastShippedAt), lastErr)
 	}
 	w.Flush()
+	// Events not yet at a remote sink exist only on this machine.
+	var local int64
+	for _, s := range st.Sinks {
+		if s.Enabled && s.Kind != "file" && s.Waiting > local {
+			local = s.Waiting
+		}
+	}
+	if local > 0 {
+		fmt.Fprintf(env.Stdout, "\nwarning: %d event(s) have not reached every remote sink and exist only on this machine; run 'adc ship' before deleting this clone\n", local)
+	}
 	for _, s := range st.Sinks {
 		if s.Dead > 0 {
 			fmt.Fprintf(env.Stdout, "\n%d event(s) for %q are in %s/%s.jsonl\n", s.Dead, s.Name, c.Cfg.DeadDir(), s.Name)
