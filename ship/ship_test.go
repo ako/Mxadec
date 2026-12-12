@@ -110,7 +110,7 @@ func TestFiltersByTypeAndClassification(t *testing.T) {
 	if res[1].Shipped != 0 || res[1].Skipped != 3 {
 		t.Fatalf("public: %+v", res[1])
 	}
-	st, _ := LoadState(cfg.StateDir(), "public")
+	st, _ := LoadSinkState(cfg, &cfg.Sinks[1])
 	if st.Offset != 3 {
 		t.Fatalf("filtered events must still advance the offset, got %d", st.Offset)
 	}
@@ -293,13 +293,41 @@ func TestKafkaNotYetAvailableIsFatal(t *testing.T) {
 
 func TestShipLockExcludesSecondShipper(t *testing.T) {
 	cfg, ob := setup(t, config.Sink{Name: "log", Kind: "file", Path: "log.jsonl"})
-	l, err := TakeLock(cfg)
+	l, err := TakeLock(cfg, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer l.Release()
 	if _, err := shipper(cfg, ob).Once(context.Background(), ""); err != ErrBusy {
 		t.Fatalf("expected ErrBusy, got %v", err)
+	}
+}
+
+// A shipper in one worktree serving the clone's remote sinks does not
+// stop another worktree from shipping its own file sinks.
+func TestBusyCloneLockStillShipsWorktreeSinks(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer srv.Close()
+	cfg, ob := setup(t,
+		config.Sink{Name: "lake", Kind: "http", URL: srv.URL},
+		config.Sink{Name: "log", Kind: "file", Path: "log.jsonl"},
+	)
+	emit(t, ob, 2, "fact.added")
+	l, err := TakeLock(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Release()
+	res, err := shipper(cfg, ob).Once(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]Result{}
+	for _, r := range res {
+		byName[r.Sink] = r
+	}
+	if !byName["lake"].Busy || byName["log"].Shipped != 2 {
+		t.Fatalf("%+v", res)
 	}
 }
 

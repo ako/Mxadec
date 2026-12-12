@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/ako/mxadec/config"
 )
 
 // State is one sink's delivery progress, kept in .adc/state/<sink>.json.
@@ -71,4 +73,35 @@ func SaveState(dir, sink string, s *State) error {
 		return err
 	}
 	return os.Rename(tmp, p)
+}
+
+// StateName is the state file name of a sink: its name, plus "@<worktree
+// id>" for worktree-scoped sinks, which keep one offset per worktree.
+func StateName(cfg *config.Config, sc *config.Sink) (string, error) {
+	if !sc.WorktreeScoped() {
+		return sc.Name, nil
+	}
+	id, err := cfg.WorktreeID()
+	if err != nil {
+		return "", err
+	}
+	return sc.Name + "@" + id, nil
+}
+
+// LoadSinkState reads the state of sc as seen from this worktree.
+func LoadSinkState(cfg *config.Config, sc *config.Sink) (*State, error) {
+	n, err := StateName(cfg, sc)
+	if err != nil {
+		return nil, err
+	}
+	return LoadState(cfg.StateDir(), n)
+}
+
+// SaveSinkState writes the state of sc as seen from this worktree.
+func SaveSinkState(cfg *config.Config, sc *config.Sink, st *State) error {
+	n, err := StateName(cfg, sc)
+	if err != nil {
+		return err
+	}
+	return SaveState(cfg.StateDir(), n, st)
 }

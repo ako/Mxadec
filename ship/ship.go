@@ -54,6 +54,8 @@ type Result struct {
 	// Fatal means the sink could not be built (bad config, unsupported
 	// kind); retrying will not help.
 	Fatal bool
+	// Busy means another shipper holds this sink's lock and was left to it.
+	Busy bool
 }
 
 func (s *Shipper) logf(f string, a ...any) {
@@ -69,34 +71,89 @@ func (s *Shipper) clock() time.Time {
 	return time.Now()
 }
 
-// LockPath is the file the ship lock is taken on.
-func LockPath(cfg *config.Config) string {
-	return filepath.Join(filepath.Dir(cfg.OutboxDir()), "ship.lock")
+// LockPath is the file a ship lock is taken on. Sinks shared by the
+// clone use one lock; worktree-scoped sinks use one lock per worktree, so
+// agents in parallel worktrees can each ship their own file sinks while a
+// single shipper serves the remote ones.
+func LockPath(cfg *config.Config, worktree bool) (string, error) {
+	dir := filepath.Dir(cfg.OutboxDir())
+	if !worktree {
+		return filepath.Join(dir, "ship.lock"), nil
+	}
+	id, err := cfg.WorktreeID()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "ship-"+id+".lock"), nil
 }
 
-// TakeLock takes the ship lock without waiting.
-func TakeLock(cfg *config.Config) (*lock.Lock, error) {
-	l, err := lock.TryLock(LockPath(cfg))
+// TakeLock takes a ship lock without waiting; ErrBusy if it is held.
+func TakeLock(cfg *config.Config, worktree bool) (*lock.Lock, error) {
+	p, err := LockPath(cfg, worktree)
+	if err != nil {
+		return nil, err
+	}
+	l, err := lock.TryLock(p)
 	if errors.Is(err, lock.ErrHeld) {
 		return nil, ErrBusy
 	}
 	return l, err
 }
 
+// lockGroups takes the locks the given sinks need. It returns the sinks
+// it can ship, the sinks left to another shipper, and a release func.
+// ErrBusy means every lock was held.
+func (s *Shipper) lockGroups(sinks []*config.Sink) (mine, busy []*config.Sink, release func(), err error) {
+	var held []*lock.Lock
+	release = func() {
+		for _, l := range held {
+			l.Release()
+		}
+	}
+	for _, worktree := range []bool{false, true} {
+		var group []*config.Sink
+		for _, sc := range sinks {
+			if sc.WorktreeScoped() == worktree {
+				group = append(group, sc)
+			}
+		}
+		if len(group) == 0 {
+			continue
+		}
+		l, lerr := TakeLock(s.Cfg, worktree)
+		switch {
+		case errors.Is(lerr, ErrBusy):
+			busy = append(busy, group...)
+		case lerr != nil:
+			release()
+			return nil, nil, func() {}, lerr
+		default:
+			held = append(held, l)
+			mine = append(mine, group...)
+		}
+	}
+	if len(mine) == 0 && len(busy) > 0 {
+		release()
+		return nil, nil, func() {}, ErrBusy
+	}
+	return mine, busy, release, nil
+}
+
 // Once drains every selected sink once and returns. Sinks run in
 // parallel; a failing sink does not stop the others. only, if set, limits
 // the run to that sink.
 func (s *Shipper) Once(ctx context.Context, only string) ([]Result, error) {
-	l, err := TakeLock(s.Cfg)
+	all, err := s.selected(only)
 	if err != nil {
 		return nil, err
 	}
-	defer l.Release()
-	sinks, err := s.selected(only)
+	sinks, busy, release, err := s.lockGroups(all)
 	if err != nil {
 		return nil, err
 	}
-	results := make([]Result, len(sinks))
+	defer release()
+	RegisterWorktree(s.Cfg)
+	results := make([]Result, len(sinks), len(sinks)+len(busy))
 	var wg sync.WaitGroup
 	for i, sc := range sinks {
 		wg.Add(1)
@@ -106,6 +163,9 @@ func (s *Shipper) Once(ctx context.Context, only string) ([]Result, error) {
 		}(i, sc)
 	}
 	wg.Wait()
+	for _, sc := range busy {
+		results = append(results, Result{Sink: sc.Name, Busy: true})
+	}
 	s.gc()
 	return results, nil
 }
@@ -113,14 +173,18 @@ func (s *Shipper) Once(ctx context.Context, only string) ([]Result, error) {
 // Daemon ships continuously until ctx is cancelled, retrying each sink
 // with exponential backoff up to MaxBackoff.
 func (s *Shipper) Daemon(ctx context.Context, only string) error {
-	l, err := TakeLock(s.Cfg)
+	all, err := s.selected(only)
 	if err != nil {
 		return err
 	}
-	defer l.Release()
-	sinks, err := s.selected(only)
+	sinks, busy, release, err := s.lockGroups(all)
 	if err != nil {
 		return err
+	}
+	defer release()
+	RegisterWorktree(s.Cfg)
+	for _, sc := range busy {
+		s.logf("%s: another shipper serves this sink", sc.Name)
 	}
 	poll := s.Poll
 	if poll <= 0 {
@@ -168,7 +232,7 @@ func (s *Shipper) build(sc *config.Sink) (sink.Sink, error) {
 
 func (s *Shipper) runOnce(ctx context.Context, sc *config.Sink) Result {
 	res := Result{Sink: sc.Name}
-	st, err := LoadState(s.Cfg.StateDir(), sc.Name)
+	st, err := LoadSinkState(s.Cfg, sc)
 	if err != nil {
 		res.Err = err
 		return res
@@ -203,7 +267,7 @@ func (s *Shipper) loop(ctx context.Context, sc *config.Sink, poll time.Duration)
 		}
 	}()
 	for {
-		st, err := LoadState(s.Cfg.StateDir(), sc.Name)
+		st, err := LoadSinkState(s.Cfg, sc)
 		if err == nil {
 			if wait := st.NextAttempt.Sub(s.clock()); wait > 0 {
 				if !sleep(ctx, min(wait, poll*30)) {
@@ -252,7 +316,7 @@ func (s *Shipper) ok(sc *config.Sink, st *State) {
 		st.Failures = 0
 		st.NextAttempt = time.Time{}
 	}
-	SaveState(s.Cfg.StateDir(), sc.Name, st)
+	SaveSinkState(s.Cfg, sc, st)
 }
 
 func (s *Shipper) fail(sc *config.Sink, st *State, err error) {
@@ -264,7 +328,7 @@ func (s *Shipper) fail(sc *config.Sink, st *State, err error) {
 		d = min(ra, MaxBackoff)
 	}
 	st.NextAttempt = s.clock().Add(d).UTC()
-	SaveState(s.Cfg.StateDir(), sc.Name, st)
+	SaveSinkState(s.Cfg, sc, st)
 }
 
 // Backoff is the delay after n consecutive failures: 1s, 2s, 4s … capped
@@ -288,8 +352,14 @@ func batchSize(sc *config.Sink) int {
 	return 1000
 }
 
-// wants reports whether the sink takes the event, by classification and type filter.
-func wants(sc *config.Sink, projectClass string, e *event.Event) bool {
+// wants reports whether the sink takes the event, by worktree,
+// classification and type filter. A worktree-scoped sink takes events
+// emitted in its own worktree (worktree is this worktree's id), and
+// events that name no worktree.
+func wants(sc *config.Sink, projectClass, worktree string, e *event.Event) bool {
+	if sc.WorktreeScoped() && e.Worktree != "" && e.Worktree != worktree {
+		return false
+	}
 	cls := e.Classification
 	if cls == "" {
 		cls = projectClass
@@ -328,9 +398,15 @@ func (s *Shipper) drain(ctx context.Context, sc *config.Sink, sk sink.Sink, st *
 		if first := evs[0].Seq; first > st.Offset+1 {
 			s.logf("%s: events %d-%d were removed from the outbox before shipping", sc.Name, st.Offset+1, first-1)
 		}
+		wt := ""
+		if sc.WorktreeScoped() {
+			if wt, err = s.Cfg.WorktreeID(); err != nil {
+				return err
+			}
+		}
 		var send []*event.Event
 		for _, e := range evs {
-			if wants(sc, s.Cfg.Project.Classification, e) {
+			if wants(sc, s.Cfg.Project.Classification, wt, e) {
 				send = append(send, e)
 			}
 		}
@@ -340,7 +416,7 @@ func (s *Shipper) drain(ctx context.Context, sc *config.Sink, sk sink.Sink, st *
 			rejected, sendErr = s.send(ctx, sk, send)
 		}
 		blocked := s.advance(sc, st, evs, send, rejected, sendErr)
-		if err := SaveState(s.Cfg.StateDir(), sc.Name, st); err != nil {
+		if err := SaveSinkState(s.Cfg, sc, st); err != nil {
 			return err
 		}
 		if blocked != nil {
@@ -488,21 +564,46 @@ func (s *Shipper) deadLetter(name string, e *event.Event, reason string) error {
 	return f.Close()
 }
 
-// gc drops outbox segments every enabled sink has shipped and that are
-// older than retain_days.
+// gc drops outbox segments that every enabled sink has shipped and that
+// are older than retain_days. A worktree-scoped sink counts once per
+// registered worktree that still exists and has shipped to it.
 func (s *Shipper) gc() {
 	minOff := int64(-1)
+	note := func(off int64) {
+		if minOff < 0 || off < minOff {
+			minOff = off
+		}
+	}
+	wts, err := Worktrees(s.Cfg)
+	if err != nil {
+		return
+	}
 	for i := range s.Cfg.Sinks {
 		sc := &s.Cfg.Sinks[i]
 		if !sc.IsEnabled() {
 			continue
 		}
-		st, err := LoadState(s.Cfg.StateDir(), sc.Name)
-		if err != nil {
-			return
+		if !sc.WorktreeScoped() {
+			st, err := LoadState(s.Cfg.StateDir(), sc.Name)
+			if err != nil {
+				return
+			}
+			note(st.Offset)
+			continue
 		}
-		if minOff < 0 || st.Offset < minOff {
-			minOff = st.Offset
+		for _, w := range wts {
+			if w.Gone {
+				continue
+			}
+			name := sc.Name + "@" + w.ID
+			if _, err := os.Stat(statePath(s.Cfg.StateDir(), name)); err != nil {
+				continue
+			}
+			st, err := LoadState(s.Cfg.StateDir(), name)
+			if err != nil {
+				return
+			}
+			note(st.Offset)
 		}
 	}
 	if minOff <= 0 {

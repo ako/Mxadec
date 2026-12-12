@@ -96,6 +96,18 @@ func TestMarshalCompactsMultiLineData(t *testing.T) {
 	}
 }
 
+func TestParallelWorkAttributesRoundTrip(t *testing.T) {
+	e := &Event{ID: "a", Source: "adc://x", Type: "dev.adc.x", Seq: 4, Stream: "s1", Branch: "feature/qr", Worktree: "w1"}
+	b, _ := e.MarshalJSON()
+	var back Event
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.Stream != "s1" || back.Branch != "feature/qr" || back.Worktree != "w1" || len(back.Extensions) != 0 {
+		t.Fatalf("%s -> %+v", b, back)
+	}
+}
+
 func TestUnknownExtensionsPassThrough(t *testing.T) {
 	in := `{"specversion":"1.0","id":"a","source":"adc://x","type":"dev.adc.x","zzext":{"k":1},"data":{}}`
 	var e Event

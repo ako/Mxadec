@@ -7,6 +7,7 @@ import (
 
 	"github.com/ako/mxadec/config"
 	"github.com/ako/mxadec/event"
+	"github.com/ako/mxadec/internal/gitinfo"
 	"github.com/ako/mxadec/outbox"
 )
 
@@ -14,6 +15,7 @@ import (
 type SinkStatus struct {
 	Name          string    `json:"name"`
 	Kind          string    `json:"kind"`
+	Scope         string    `json:"scope"` // clone or worktree
 	Enabled       bool      `json:"enabled"`
 	Offset        int64     `json:"offset"`
 	Waiting       int64     `json:"waiting"`
@@ -28,13 +30,20 @@ type SinkStatus struct {
 
 // Status is the outbox and per-sink delivery state.
 type Status struct {
-	Source     string       `json:"source"`
-	Outbox     string       `json:"outbox"`
-	FirstSeq   int64        `json:"first_seq"`
-	LastSeq    int64        `json:"last_seq"`
-	Segments   int          `json:"segments"`
-	Sinks      []SinkStatus `json:"sinks"`
-	ShipLocked bool         `json:"ship_running"`
+	Source   string `json:"source"`
+	Outbox   string `json:"outbox"`
+	Shared   bool   `json:"shared"` // outbox shared by the clone's worktrees
+	Stream   string `json:"stream"`
+	Worktree string `json:"worktree"`
+	Branch   string `json:"branch,omitempty"`
+	FirstSeq int64  `json:"first_seq"`
+	LastSeq  int64  `json:"last_seq"`
+	Segments int    `json:"segments"`
+	// Worktrees lists the worktrees that have shipped from this outbox.
+	Worktrees []Worktree   `json:"worktrees,omitempty"`
+	Sinks     []SinkStatus `json:"sinks"`
+	// ShipLocked: another shipper serves the clone's shared sinks.
+	ShipLocked bool `json:"ship_running"`
 }
 
 // GetStatus reads the state of every configured sink.
@@ -43,14 +52,22 @@ func GetStatus(cfg *config.Config, ob *outbox.Outbox) (*Status, error) {
 	if err != nil {
 		return nil, err
 	}
-	st := &Status{Source: cfg.Project.Source, Outbox: cfg.OutboxDir(), Segments: len(segs)}
+	wt, err := cfg.WorktreeID()
+	if err != nil {
+		return nil, err
+	}
+	st := &Status{Source: cfg.Project.Source, Outbox: cfg.OutboxDir(), Shared: cfg.SharedOutbox(),
+		Stream: ob.Stream, Worktree: wt, Branch: gitinfo.Branch(cfg.Root), Segments: len(segs)}
+	if st.Worktrees, err = Worktrees(cfg); err != nil {
+		return nil, err
+	}
 	if st.LastSeq, err = ob.LastSeq(); err != nil {
 		return nil, err
 	}
 	if st.FirstSeq, err = ob.FirstSeq(); err != nil {
 		return nil, err
 	}
-	if l, err := TakeLock(cfg); errors.Is(err, ErrBusy) {
+	if l, err := TakeLock(cfg, false); errors.Is(err, ErrBusy) {
 		st.ShipLocked = true
 	} else if err == nil {
 		l.Release()
@@ -65,16 +82,27 @@ func GetStatus(cfg *config.Config, ob *outbox.Outbox) (*Status, error) {
 	}
 	for i := range cfg.Sinks {
 		sc := &cfg.Sinks[i]
-		s, err := LoadState(cfg.StateDir(), sc.Name)
+		s, err := LoadSinkState(cfg, sc)
 		if err != nil {
 			return nil, fmt.Errorf("sink %q: %w", sc.Name, err)
 		}
-		w := st.LastSeq - s.Offset
-		if w < 0 {
-			w = 0
+		// Count what the sink would actually take, not just the seq gap:
+		// filters and other worktrees' events are skipped.
+		wtID := ""
+		if sc.WorktreeScoped() {
+			wtID = wt
+		}
+		var w int64
+		if err := ob.Scan(s.Offset+1, func(e *event.Event) bool {
+			if wants(sc, cfg.Project.Classification, wtID, e) {
+				w++
+			}
+			return true
+		}); err != nil {
+			return nil, err
 		}
 		st.Sinks = append(st.Sinks, SinkStatus{
-			Name: sc.Name, Kind: sc.Kind, Enabled: isActive[sc.Name],
+			Name: sc.Name, Kind: sc.Kind, Scope: scope(sc), Enabled: isActive[sc.Name],
 			Offset: s.Offset, Waiting: w, Shipped: s.Shipped, Skipped: s.Skipped, Dead: s.Dead,
 			LastShippedAt: s.LastShippedAt, LastError: s.LastError, LastErrorAt: s.LastErrorAt, NextAttempt: s.NextAttempt,
 		})
@@ -86,10 +114,11 @@ func GetStatus(cfg *config.Config, ob *outbox.Outbox) (*Status, error) {
 // matching from: an event id, an RFC 3339 time, "start", or "seq:N".
 // It returns the first seq that will be resent.
 func Replay(cfg *config.Config, ob *outbox.Outbox, sinkName, from string) (int64, error) {
-	if _, ok := cfg.Sink(sinkName); !ok {
+	sc, ok := cfg.Sink(sinkName)
+	if !ok {
 		return 0, fmt.Errorf("no sink named %q", sinkName)
 	}
-	l, err := TakeLock(cfg)
+	l, err := TakeLock(cfg, sc.WorktreeScoped())
 	if err != nil {
 		return 0, err
 	}
@@ -138,7 +167,7 @@ func Replay(cfg *config.Config, ob *outbox.Outbox, sinkName, from string) (int64
 			return 0, fmt.Errorf("no retained event matches %q", from)
 		}
 	}
-	st, err := LoadState(cfg.StateDir(), sinkName)
+	st, err := LoadSinkState(cfg, sc)
 	if err != nil {
 		return 0, err
 	}
@@ -146,8 +175,15 @@ func Replay(cfg *config.Config, ob *outbox.Outbox, sinkName, from string) (int64
 	st.Failures = 0
 	st.NextAttempt = time.Time{}
 	st.Rejects = nil
-	if err := SaveState(cfg.StateDir(), sinkName, st); err != nil {
+	if err := SaveSinkState(cfg, sc, st); err != nil {
 		return 0, err
 	}
 	return target, nil
+}
+
+func scope(sc *config.Sink) string {
+	if sc.WorktreeScoped() {
+		return "worktree"
+	}
+	return "clone"
 }

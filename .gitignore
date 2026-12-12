@@ -1,5 +1,4 @@
-/adc
-/adc.exe
+# build output (go build -o dist/ ./cmd/adc)
 /dist/
-# adc outbox and shipping state
+# adc outbox and shipping state outside git checkouts
 .adc/

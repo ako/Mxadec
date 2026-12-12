@@ -11,6 +11,8 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"github.com/ako/mxadec/internal/gitinfo"
+	"github.com/ako/mxadec/internal/ids"
 	"github.com/ako/mxadec/redact"
 )
 
@@ -34,6 +36,10 @@ type Config struct {
 	Root string `toml:"-"`
 	// File is the path of the loaded file.
 	File string `toml:"-"`
+
+	outboxDir  string
+	shared     bool
+	worktreeID string
 }
 
 // Project identifies the event source.
@@ -44,6 +50,9 @@ type Project struct {
 
 // Outbox configures local storage.
 type Outbox struct {
+	// Path is the outbox directory, relative to the config root. Leave it
+	// unset to share one outbox between all worktrees of a git clone, in
+	// <git common dir>/adc/outbox (or .adc/outbox outside git).
 	Path            string `toml:"path"`
 	RetainDays      int    `toml:"retain_days"`
 	SegmentMaxBytes int64  `toml:"segment_max_bytes"`
@@ -68,6 +77,10 @@ type Sink struct {
 	// file
 	Path   string `toml:"path"`
 	Format string `toml:"format"` // envelope (default) or data-only
+	// Scope is "worktree" (default): the sink takes only events emitted in
+	// the worktree that ships it, with its own offset per worktree, so a
+	// tracked log follows its branch. "all" takes every event in the outbox.
+	Scope string `toml:"scope"`
 
 	// http
 	URL       string `toml:"url"`
@@ -148,9 +161,6 @@ func (c *Config) applyDefaults() {
 	if c.Project.Classification == "" {
 		c.Project.Classification = "internal"
 	}
-	if c.Outbox.Path == "" {
-		c.Outbox.Path = ".adc/outbox"
-	}
 	if c.Outbox.RetainDays == 0 {
 		c.Outbox.RetainDays = 30
 	}
@@ -163,6 +173,9 @@ func (c *Config) applyDefaults() {
 		case "file":
 			if s.Format == "" {
 				s.Format = "envelope"
+			}
+			if s.Scope == "" {
+				s.Scope = "worktree"
 			}
 			if s.MaxClassification == "" {
 				s.MaxClassification = "confidential" // stays on this machine
@@ -225,6 +238,9 @@ func (c *Config) Check() error {
 			}
 			if s.Format != "envelope" && s.Format != "data-only" {
 				add("%s: format %q must be envelope or data-only", where, s.Format)
+			}
+			if s.Scope != "" && s.Scope != "worktree" && s.Scope != "all" {
+				add("%s: scope %q must be worktree or all", where, s.Scope)
 			}
 		case "http":
 			if s.URL == "" {
@@ -292,8 +308,54 @@ func (c *Config) Abs(p string) string {
 	return filepath.Join(c.Root, p)
 }
 
-// OutboxDir is the absolute outbox directory.
-func (c *Config) OutboxDir() string { return c.Abs(c.Outbox.Path) }
+// OutboxDir is the absolute outbox directory. With no outbox.path it is
+// <git common dir>/adc/outbox, shared by every worktree of the clone, or
+// .adc/outbox when the root is not in a git repository.
+func (c *Config) OutboxDir() string {
+	if c.outboxDir == "" {
+		switch {
+		case c.Outbox.Path != "":
+			c.outboxDir = c.Abs(c.Outbox.Path)
+		case gitinfo.CommonDir(c.Root) != "":
+			c.outboxDir = filepath.Join(gitinfo.CommonDir(c.Root), "adc", "outbox")
+			c.shared = true
+		default:
+			c.outboxDir = c.Abs(filepath.Join(".adc", "outbox"))
+		}
+	}
+	return c.outboxDir
+}
+
+// SharedOutbox reports whether the outbox lives in the git common
+// directory, shared by all worktrees of the clone.
+func (c *Config) SharedOutbox() bool {
+	c.OutboxDir()
+	return c.shared
+}
+
+// WorktreeID is a random id naming this worktree, created on first use
+// and kept in the worktree's own git directory (or .adc/ outside git).
+// It tells apart events from parallel agents sharing one outbox.
+func (c *Config) WorktreeID() (string, error) {
+	if c.worktreeID != "" {
+		return c.worktreeID, nil
+	}
+	dir := gitinfo.GitDir(c.Root)
+	if dir == "" {
+		dir = filepath.Join(c.Root, ".adc")
+	}
+	p := filepath.Join(dir, "adc-worktree-id")
+	id, err := ids.ReadOrCreate(p)
+	if err != nil {
+		return "", fmt.Errorf("worktree id: %w", err)
+	}
+	c.worktreeID = id
+	return id, nil
+}
+
+// WorktreeScoped reports whether a sink keeps a separate offset per
+// worktree and takes only that worktree's events.
+func (s *Sink) WorktreeScoped() bool { return s.Kind == "file" && s.Scope != "all" }
 
 // StateDir holds per-sink offsets, next to the outbox.
 func (c *Config) StateDir() string { return filepath.Join(filepath.Dir(c.OutboxDir()), "state") }
@@ -371,7 +433,7 @@ source = %q
 classification = "internal"   # public, internal or confidential
 
 [outbox]
-path = ".adc/outbox"          # segment files, git-ignored
+# path = ".adc/outbox"        # default: <git common dir>/adc/outbox, shared by all worktrees
 retain_days = 30              # shipped segments kept this long
 
 [[sink]]

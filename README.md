@@ -2,7 +2,8 @@
 
 `adc` records agentic development events (facts, gates, reports, decisions and sessions) in a local outbox, then ships them to JSONL files, an HTTP endpoint, or later a broker. It implements the [event collector proposal](https://github.com/ako/RoosterV2/blob/claude/awesome-franklin-g00lwq/docs/proposals/event-collector.md).
 
-- **Producers write one thing.** `adc emit` (or the Go library) wraps a payload in a CloudEvents 1.0 envelope, adds provenance, and fsyncs it to `.adc/outbox`. It never touches the network.
+- **Producers write one thing.** `adc emit` (or the Go library) wraps a payload in a CloudEvents 1.0 envelope, adds provenance, and fsyncs it to the local outbox. It never touches the network.
+- **Parallel agents are safe.** All worktrees of a clone share one outbox in the git directory, so agents in parallel branches can't reuse sequence numbers or lose events when a worktree is removed. See [Parallel agents and worktrees](#parallel-agents-and-worktrees).
 - **Shipping is separate.** `adc ship` delivers to every configured sink and keeps a separate offset for each one, so a broken sink delays only itself. Delivery is at-least-once, and every event has a stable ULID `id` for dedupe.
 - **Single binary.** No services are required. The only dependency is a TOML parser.
 
@@ -15,6 +16,8 @@
 | 3. Producers | Not started; see [Integrations](#integrations) for the intended calls |
 | 4. Kafka sink | Config is accepted and validated; shipping to Kafka returns "not available yet" |
 
+`TestParallelWorktrees` covers three worktrees emitting at the same time: one gap-free stream, every event delivered to the lake once, and each worktree's log holding only its own branch.
+
 Both executable exit checks have tests. Phase 1 (`TestPhase1ExitCriteria`): a re-import adds 0 events, and `facts/events.jsonl` stays byte-identical. Phase 2 (`TestReceiverKilledMidRun`): the receiver dies mid-batch and restarts, and every event is stored exactly once.
 
 ## Install
@@ -23,12 +26,12 @@ Both executable exit checks have tests. Phase 1 (`TestPhase1ExitCriteria`): a re
 go install github.com/ako/mxadec/cmd/adc@latest
 ```
 
-Or build from a checkout with `go build -o adc ./cmd/adc`. It needs Go 1.24 or later and runs on Linux, macOS and Windows.
+Or build from a checkout with `go build -o dist/ ./cmd/adc`. It needs Go 1.24 or later and runs on Linux, macOS and Windows.
 
 ## Quick start
 
 ```sh
-adc init                                  # writes .adc.toml (source from the git remote) and ignores .adc/
+adc init                                  # writes .adc.toml (source from the git remote)
 adc emit gate.passed --subject verify --data '{"kind":"verify","errors":0}'
 adc ship --once                           # deliver to every sink, then exit
 adc status
@@ -61,7 +64,8 @@ source = "adc://github.com/ako/roosterv2"   # stable across clones
 classification = "internal"                  # public | internal | confidential (default internal)
 
 [outbox]
-path = ".adc/outbox"          # git-ignored
+# path = ".adc/outbox"        # default: <git common dir>/adc/outbox, shared by all worktrees;
+                              # .adc/outbox outside git. An explicit path gives each worktree its own.
 retain_days = 30              # shipped segments are deleted after this
 # segment_max_bytes = 8388608
 
@@ -74,6 +78,7 @@ name = "repo-log"
 kind = "file"
 path = "facts/events.jsonl"
 format = "data-only"          # write data alone, byte for byte (default: envelope)
+# scope = "worktree"          # default: only this worktree's events, offset per worktree; "all": every event
 # types = ["fact.*", "assumption.*"]
 # max_classification = "confidential"   # file default; other sinks default to internal
 
@@ -105,6 +110,7 @@ Environment variables:
 | `ADC_SESSION` | Session id; by default it comes from `CLAUDE_CODE_SESSION_ID` |
 | `ADC_ACTOR` | Actor; by default `agent` inside Claude Code (`CLAUDECODE=1`), otherwise `human:<login>` |
 | `ADC_COMMIT` | Commit; by default `git rev-parse --short HEAD` |
+| `ADC_BRANCH` | Branch; by default the checked-out branch (empty when HEAD is detached) |
 | `ADC_TOOL` | Producer and version, placed before `adc/<version>` in `adctool` |
 
 ## Event envelope
@@ -113,13 +119,15 @@ Environment variables:
 {"specversion":"1.0","id":"01JF3K7Q9X2M4T8VYB6N0RZC5D","source":"adc://github.com/ako/roosterv2",
  "type":"dev.adc.assumption.rejected","subject":"ASM-015","time":"2026-12-10T14:03:22Z",
  "dataschema":"adc://schema/fact/1","datacontenttype":"application/json",
- "adcsession":"session_011oK82r","adcactor":"agent","adccommit":"671364f",
- "adctool":"facts.py/2.1 adc/0.1.0","adcclassification":"internal","adcseq":412,
+ "adcsession":"session_011oK82r","adcactor":"agent","adcbranch":"feature/qr","adccommit":"671364f",
+ "adctool":"facts.py/2.1 adc/0.1.0","adcclassification":"internal",
+ "adcworktree":"d176a02524bfdbac","adcstream":"b121ffefb6bf8a67","adcseq":412,
  "data":{"because":"QR must refresh every 30 s"}}
 ```
 
 - `data` bytes are kept exactly as the producer gave them. Only redaction, or a payload that spans several lines, re-encodes it.
-- `adcseq` is assigned by the outbox: per source, gap-free and increasing.
+- `adcseq` is assigned by the outbox and is gap-free and increasing within `adcstream`, the outbox's random id. Order and gap checks apply per source and stream: separate clones of one project are separate streams.
+- `adcbranch` is the branch at emit time. `adcworktree` is a random id for the emitting worktree, kept in its git directory, so it tells apart parallel agents in one clone without exposing local paths.
 - `adcredacted: true` marks an event whose data was masked at emit time.
 - `adcclassification` carries the project label. A sink skips events above its `max_classification`.
 - Unknown attributes pass through untouched.
@@ -131,10 +139,10 @@ Environment variables:
 | No loss | `emit` fsyncs the outbox segment before returning. A torn last line from a crash is ignored, then repaired on the next append. |
 | At-least-once | A sink's offset (`.adc/state/<sink>.json`) moves only after the sink acknowledges. |
 | Dedupe | The `id` is set once. The reference receiver acknowledges duplicates without storing them again. |
-| Ordering | One outbox per source, and `adcseq` is gap-free. |
+| Ordering | `adcseq` is gap-free per stream (one outbox per clone, shared by its worktrees). |
 | Backpressure | 408, 425, 429, 5xx and network errors pause only that sink. |
 | Poison events | An event a sink rejects (4xx or 207) three times moves to `.adc/dead/<sink>.jsonl`. If a whole batch is rejected, its events are retried one at a time to find which one is bad. |
-| Retention | `ship` deletes segments that every enabled sink has shipped and that are older than `retain_days`. |
+| Retention | `ship` deletes segments that every enabled sink has shipped and that are older than `retain_days`. A worktree-scoped sink counts once for each existing worktree that has shipped to it. |
 
 ### HTTP sink contract
 
@@ -146,6 +154,27 @@ The sink sends `POST <url>` with `Content-Type: application/cloudevents-batch+js
 - **Any other 4xx**: the batch is rejected.
 
 `adc receive` implements this contract. It checks the bearer token and the HMAC, validates each envelope, drops ids it has already stored (also after a restart), and appends to a JSONL file that `duckgraphlake` can read.
+
+## Parallel agents and worktrees
+
+Agents often work in parallel: in several worktrees of one clone, or in separate clones and containers.
+
+| Where agents run | Outbox | Sequence | Shipping |
+| --- | --- | --- | --- |
+| Same checkout | Shared | One stream; appends take a file lock | One shipper at a time |
+| Worktrees of one clone | Shared, in `<git common dir>/adc/outbox` | One stream | Clone-wide sinks (HTTP, Kafka, `scope = "all"` files) ship once, from whichever worktree runs `adc ship`. Worktree-scoped file sinks ship separately from each worktree. |
+| Separate clones or containers | One per clone | One stream per clone | Each clone ships its own events |
+
+- **Each worktree has its own log.** A file sink is worktree-scoped by default: it takes only events emitted in its own worktree and keeps a separate offset there (`.adc/state/<sink>@<worktree>.json`). A tracked `facts/events.jsonl` therefore holds exactly its own branch's events, and a shipper in one worktree never writes into another's files.
+- **Two locks.** One lock serves the clone-wide sinks and one serves each worktree's own sinks. While a daemon in one worktree ships to the lake, another worktree's `adc ship --once` still writes its own log and reports the lake as "left to the shipper already running".
+- **Removing a worktree loses nothing.** The outbox lives in the clone's git directory, not in the worktree. Deleting a whole clone or container does lose unshipped events, so ship from the `Stop` hook. `adc status` warns when events have not reached every remote sink.
+- **Merging branches.** The log is append-only, so tell git to keep both sides' lines when merging:
+
+  ```gitattributes
+  facts/events.jsonl merge=union
+  ```
+
+- **Fact id collisions are still the producer's problem.** If two branches each create `SLC-010`, the lake receives two `fact.added` events for `source#SLC-010` with different event ids and branches. `adc` delivers both faithfully. Either the lake flags them as a conflict, keyed on the creating event's id, or `facts.py` assigns ids that can't collide.
 
 ## Integrations
 
@@ -200,14 +229,15 @@ e, err := c.Emit("gate.passed", map[string]any{"kind": "verify", "errors": 0},
 | Package | Role |
 | --- | --- |
 | `event` | Envelope, ULIDs, validation |
-| `config` | `.adc.toml` loading, defaults, secret check |
+| `config` | `.adc.toml` loading, defaults, secret check, outbox location, worktree id |
 | `redact` | Field deny-list and secret scanner |
 | `outbox` | Segmented, fsync'd, append-only store |
 | `sink` | File and HTTP sinks |
-| `ship` | Per-sink offsets, backoff, dead letters, replay, status |
+| `ship` | Per-sink and per-worktree offsets, locks, backoff, dead letters, replay, status, worktree registry |
 | `receiver` | Reference HTTP receiver |
 | `adc` | Producer library: emit, import |
 | `internal/cli`, `cmd/adc` | The command line |
+| `internal/gitinfo`, `internal/ids`, `internal/lock` | git queries, on-disk ids, file locks |
 
 ## Open questions from the proposal: what this code assumes
 
