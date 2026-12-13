@@ -14,7 +14,7 @@
 | 1. Outbox and file sink | Done: envelope, ULIDs, segments, `emit`, `ship`, `status`, `import`, `replay`, `validate`, `tail`, redaction |
 | 2. HTTP sink | Done: batching, backoff, `Retry-After`, per-sink offsets, HMAC, dead letters, and a reference receiver (`adc receive`) |
 | 3. Producers | Not started; see [Integrations](#integrations) for the intended calls |
-| 4. Kafka sink | Config is accepted and validated; shipping to Kafka returns "not available yet" |
+| 4. Kafka sink | Config is accepted and validated; shipping to Kafka returns "not available yet". [duckgraphlake](#duckgraphlake) already ingests over HTTP. |
 
 `TestParallelWorktrees` covers three worktrees emitting at the same time: one gap-free stream, every event delivered to the lake once, and each worktree's log holding only its own branch.
 
@@ -88,6 +88,7 @@ kind = "http"
 url = "https://events.example.org/v1/events"
 batch = 100
 auth = "env:ADC_HTTP_TOKEN"   # sent as Authorization: Bearer
+# key = "source"              # sent as ?key=<source>, so one project's events keep one partition
 hmac = "env:ADC_HMAC_KEY"     # X-Adc-Signature: sha256=<hex of the body>
 # timeout_s = 30
 # allow_http = false          # plain http is refused except for loopback hosts
@@ -150,8 +151,8 @@ The sink sends `POST <url>` with `Content-Type: application/cloudevents-batch+js
 
 - **2xx**: all events are stored, including ones it already had.
 - **207**: some events were refused. The body names them, `{"rejected":[{"id":"…","reason":"…"}]}`; a plain array of ids also works. Every other event counts as stored.
-- **408, 425, 429, 5xx**: retry later. `Retry-After` is honoured.
-- **Any other 4xx**: the batch is rejected.
+- **400, 409, 413, 415, 422**: the batch is refused. `adc` resends it one event at a time to find the bad ones, which dead-letter after three refusals.
+- **Anything else** (401, 403, 404, 429, 5xx, network errors): retry later with backoff, honouring `Retry-After`. These mean the sink or receiver is misconfigured or unavailable, not that the events are bad, so they never dead-letter. `adc status` shows the error.
 
 `adc receive` implements this contract. It checks the bearer token and the HMAC, validates each envelope, drops ids it has already stored (also after a restart), and appends to a JSONL file that `duckgraphlake` can read.
 
@@ -175,6 +176,48 @@ Agents often work in parallel: in several worktrees of one clone, or in separate
   ```
 
 - **Fact id collisions are still the producer's problem.** If two branches each create `SLC-010`, the lake receives two `fact.added` events for `source#SLC-010` with different event ids and branches. `adc` delivers both faithfully. Either the lake flags them as a conflict, keyed on the creating event's id, or `facts.py` assigns ids that can't collide.
+
+## duckgraphlake
+
+[duckgraphlake](https://github.com/ako/duckgraphlake) build `3f2fcc7` (or newer) takes `adc`'s HTTP sink as it is: `POST /events/<topic>` accepts `application/cloudevents-batch+json`. Tested end to end against the `3f2fcc7` linux_amd64 release:
+
+```toml
+[[sink]]
+name = "lake"
+kind = "http"
+url = "http://127.0.0.1:9495/events/adc.events"   # https off loopback
+auth = "env:DUCKGRAPHLAKE_TOKEN"
+key = "source"
+```
+
+What arrives, in table `"local__adc.events"`:
+
+- **Value:** the event's `data`, re-encoded compactly (`facts/events.jsonl` keeps the exact bytes through the file sink).
+- **Headers:** every attribute as a `ce_*` header: `ce_id`, `ce_source`, `ce_type`, `ce_subject`, `ce_time`, `ce_dataschema`, and `ce_adcsession`, `ce_adcactor`, `ce_adcbranch`, `ce_adccommit`, `ce_adctool`, `ce_adcclassification`, `ce_adcworktree`, `ce_adcstream`, `ce_adcseq`.
+- **Key:** the source.
+- **Event views:** one per type, such as `adc.dev_adc_fact_added`, with `event_id`, `event_time`, `subject` and the payload's fields.
+
+Four things to know:
+
+1. **The lake keeps duplicates.** Delivery is at-least-once, and `/events` stores a resent event again. Read through a view that keeps the first record per `ce_id`:
+
+   ```sql
+   CREATE OR REPLACE VIEW adc_events AS
+   SELECT warpstream.headers['ce_id'] AS id, warpstream.headers['ce_source'] AS source,
+          warpstream.headers['ce_type'] AS type, warpstream.headers['ce_subject'] AS subject,
+          CAST(warpstream.headers['ce_time'] AS TIMESTAMPTZ) AS time,
+          warpstream.headers['ce_adcsession'] AS session, warpstream.headers['ce_adcactor'] AS actor,
+          warpstream.headers['ce_adcbranch'] AS branch, warpstream.headers['ce_adccommit'] AS commit,
+          warpstream.headers['ce_adcworktree'] AS worktree, warpstream.headers['ce_adcstream'] AS stream,
+          CAST(warpstream.headers['ce_adcseq'] AS BIGINT) AS seq,
+          CAST(decode(warpstream.value) AS JSON) AS data
+   FROM "local__adc.events"
+   QUALIFY row_number() OVER (PARTITION BY warpstream.headers['ce_id'] ORDER BY warpstream."offset") = 1;
+   ```
+
+2. **The event views lack provenance.** The schema is the first segment of `ce_source`, so every `adc://…` project shares schema `adc`. The views have no source, session, branch or commit column. Use `adc_events`, or `warpstream.headers`, to tell projects and agents apart.
+3. **One bad event refuses the whole batch with 400.** `adc` then resends that batch one event at a time.
+4. **The lake answers 400 for problems that aren't the event's fault**, such as the Kafka endpoint being off. `adc` would then dead-letter good events after three tries.
 
 ## Integrations
 
