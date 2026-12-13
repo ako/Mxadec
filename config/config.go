@@ -90,7 +90,7 @@ type Sink struct {
 	TimeoutS  int    `toml:"timeout_s"`  // request timeout, default 30
 	AllowHTTP bool   `toml:"allow_http"` // permit plain http (loopback is always allowed)
 
-	// kafka
+	// kafka; Key also applies to http ("source": sent as ?key=)
 	Brokers []string `toml:"brokers"`
 	Topic   string   `toml:"topic"`
 	Key     string   `toml:"key"`
@@ -245,6 +245,9 @@ func (c *Config) Check() error {
 		case "http":
 			if s.URL == "" {
 				add("%s: url is required", where)
+			}
+			if s.Key != "" && s.Key != "source" {
+				add("%s: key %q must be source (sent as ?key=, e.g. for duckgraphlake's /events endpoint) or unset", where, s.Key)
 			}
 			for k, v := range map[string]string{"auth": s.Auth, "hmac": s.HMAC} {
 				if v != "" && !strings.HasPrefix(v, "env:") {

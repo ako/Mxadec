@@ -34,11 +34,14 @@ const SignatureHeader = "X-Adc-Signature"
 //
 //	{"rejected": [{"id": "01J…", "reason": "unknown dataschema"}]}
 //
-// A plain array of id strings is accepted too. 408, 425, 429 and 5xx are
-// retried; any other 4xx is permanent for the batch.
+// A plain array of id strings is accepted too. Only 400, 409, 413, 415
+// and 422 count against the events in the batch. Every other failure is
+// retried with backoff: 401, 403, 404 and the like mean the sink is
+// misconfigured, not that the events are bad, so they never dead-letter.
 type HTTP struct {
 	name    string
 	url     string
+	keyBy   string // "source": send ?key=<event source>
 	authEnv string
 	hmacEnv string
 	ua      string
@@ -64,6 +67,7 @@ func NewHTTP(s *config.Sink, userAgent string) (*HTTP, error) {
 	return &HTTP{
 		name:    s.Name,
 		url:     s.URL,
+		keyBy:   s.Key,
 		authEnv: strings.TrimPrefix(s.Auth, "env:"),
 		hmacEnv: strings.TrimPrefix(s.HMAC, "env:"),
 		ua:      userAgent,
@@ -116,7 +120,20 @@ func (h *HTTP) Send(ctx context.Context, evs []*event.Event) (map[string]string,
 	if err != nil {
 		return nil, &Error{Permanent: true, Err: err}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.url, bytes.NewReader(body))
+	target := h.url
+	if h.keyBy == "source" && len(evs) > 0 {
+		// One key per batch: an outbox holds one source, so this keeps a
+		// project's events on one partition, in order.
+		u, err := url.Parse(h.url)
+		if err != nil {
+			return nil, &Error{Err: err}
+		}
+		q := u.Query()
+		q.Set("key", evs[0].Source)
+		u.RawQuery = q.Encode()
+		target = u.String()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
 		return nil, &Error{Permanent: true, Err: err}
 	}
@@ -155,14 +172,18 @@ func (h *HTTP) Send(ctx context.Context, evs []*event.Event) (map[string]string,
 	}
 	msg := fmt.Errorf("%s: %s", resp.Status, snippet(rb))
 	retry := retryAfter(resp.Header.Get("Retry-After"))
-	switch resp.StatusCode {
-	case http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests:
-		return nil, &Error{RetryAfter: retry, Err: msg}
+	return nil, &Error{Permanent: permanentStatus(resp.StatusCode), RetryAfter: retry, Err: msg}
+}
+
+// permanentStatus reports whether a status says the events themselves
+// were refused, so retrying them unchanged cannot succeed.
+func permanentStatus(code int) bool {
+	switch code {
+	case http.StatusBadRequest, http.StatusConflict, http.StatusRequestEntityTooLarge,
+		http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
+		return true
 	}
-	if resp.StatusCode >= 500 {
-		return nil, &Error{RetryAfter: retry, Err: msg}
-	}
-	return nil, &Error{Permanent: true, Err: msg}
+	return false
 }
 
 func parseRejected(b []byte) (map[string]string, error) {
