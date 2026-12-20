@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ako/mxadec/event"
+	"github.com/ako/mxadec/facts"
 	"github.com/ako/mxadec/ship"
 )
 
@@ -55,7 +56,7 @@ type ImportResult struct {
 // their content, so running the import again adds nothing.
 func (c *Client) Import(path string) (*ImportResult, error) {
 	if c.disabled {
-		return nil, fmt.Errorf("adc is disabled (no %s, or ADC_DISABLED is set)", ".adc.toml")
+		return nil, errDisabled
 	}
 	// The worktree lock guards this worktree's file-sink offsets, which
 	// the import may move. Clone-wide sinks are aligned only if their lock
@@ -129,6 +130,18 @@ func (c *Client) Import(path string) (*ImportResult, error) {
 			return nil, err
 		}
 		res.Added += len(chunk)
+	}
+	// Imported fact history seeds the fact book, so new ids continue after it.
+	var factEvents []*event.Event
+	for _, e := range batch {
+		if strings.HasPrefix(event.ShortType(e.Type), "fact.") {
+			factEvents = append(factEvents, e)
+		}
+	}
+	if len(factEvents) > 0 {
+		if err := c.foldIntoBook(factEvents); err != nil {
+			return nil, err
+		}
 	}
 	if res.Added == 0 || abs == "" {
 		return res, nil
@@ -227,7 +240,7 @@ func (c *Client) wrapLine(line []byte, occ map[string]int, worktree string) (*ev
 		Type:            typ,
 		Subject:         legacy.ID,
 		Time:            t.UTC(),
-		DataSchema:      event.DefaultDataSchema(typ),
+		DataSchema:      facts.SchemaFactsPy,
 		DataContentType: "application/json",
 		Tool:            "adc-import " + UserAgent(),
 		Worktree:        worktree,

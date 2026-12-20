@@ -20,6 +20,8 @@ import (
 	"github.com/ako/mxadec/redact"
 )
 
+var errDisabled = errors.New("adc is disabled: no .adc.toml or user config, or ADC_DISABLED is set")
+
 // Version is the adc version, set at build time with -ldflags.
 var Version = "0.1.0-dev"
 
@@ -99,7 +101,7 @@ func (c *Client) Emit(typ string, data any, o Options) (*event.Event, error) {
 // Build creates the envelope Emit would append, without appending it.
 func (c *Client) Build(typ string, data any, o Options) (*event.Event, error) {
 	if c.disabled {
-		return nil, errors.New("adc is disabled")
+		return nil, errDisabled
 	}
 	if strings.TrimSpace(typ) == "" {
 		return nil, errors.New("event type is required")

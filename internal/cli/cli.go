@@ -25,6 +25,8 @@ Usage:
 Write to the outbox:
   emit <type>       wrap a payload in an event and append it (never uses the network)
   import <file>     wrap an existing event log; re-running adds nothing
+  fact <sub>        record requirements, rules, components, tests and their links
+                    (add, batch, link, unlink, set, show, list, types)
 
 Ship from the outbox:
   ship              send unshipped events to every sink (--once: one pass, no retries)
@@ -73,6 +75,7 @@ func Run(env Env, args []string) int {
 	}
 	cmds := map[string]func(Env, []string) error{
 		"emit":     cmdEmit,
+		"fact":     cmdFact,
 		"import":   cmdImport,
 		"ship":     cmdShip,
 		"daemon":   cmdDaemon,
