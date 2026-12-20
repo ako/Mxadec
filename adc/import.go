@@ -134,7 +134,7 @@ func (c *Client) Import(path string) (*ImportResult, error) {
 	// Imported fact history seeds the fact book, so new ids continue after it.
 	var factEvents []*event.Event
 	for _, e := range batch {
-		if strings.HasPrefix(event.ShortType(e.Type), "fact.") {
+		if k := event.ShortType(e.Type); strings.HasPrefix(k, "fact.") || strings.HasPrefix(k, "assumption.") {
 			factEvents = append(factEvents, e)
 		}
 	}

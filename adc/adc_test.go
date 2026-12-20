@@ -175,3 +175,19 @@ func TestLegacyType(t *testing.T) {
 		}
 	}
 }
+
+// TestImportFoldsAssumptions: assumption.confirmed in facts.py history
+// moves the fact's status in the book.
+func TestImportFoldsAssumptions(t *testing.T) {
+	dir, c := newRepo(t)
+	asm := filepath.Join(dir, "asm.jsonl")
+	os.WriteFile(asm, []byte(`{"at": "2026-12-11T09:00:00+00:00", "event": "add", "id": "ASM-009", "data": {"id": "ASM-009", "type": "assumption", "title": "t", "status": "open", "links": []}}
+{"at": "2026-12-11T09:01:00+00:00", "event": "assumption.confirmed", "id": "ASM-009", "data": {"status": {"from": "open", "to": "confirmed"}, "by": "po"}}
+`), 0o644)
+	if _, err := c.Import(asm); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := c.Book(); b.Facts["ASM-009"] == nil || b.Facts["ASM-009"].Status != "confirmed" {
+		t.Fatalf("assumption.confirmed not folded into the book: %+v", b.Facts["ASM-009"])
+	}
+}

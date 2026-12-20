@@ -5,6 +5,8 @@
 - **Producers write one thing.** `adc emit` (or the Go library) wraps a payload in a CloudEvents 1.0 envelope, adds provenance, and fsyncs it to the local outbox. It never touches the network.
 - **Parallel agents are safe.** All worktrees of a clone share one outbox in the git directory, so agents in parallel branches can't reuse sequence numbers or lose events when a worktree is removed. See [Parallel agents and worktrees](#parallel-agents-and-worktrees).
 - **Shipping is separate.** `adc ship` delivers to every configured sink and keeps a separate offset for each one, so a broken sink delays only itself. Delivery is at-least-once, and every event has a stable ULID `id` for dedupe.
+- **Business traceability.** Agents record what they understood and built as facts: the source (prompt, PRD, ticket), requirements, personas, business and security rules, components and tests, and the links between them. The [lake views](#traceability-in-the-lake) answer, across every agent and project: which requirements are implemented and tested, and in which components?
+- **Every agent, one lake.** A [user config](#every-agent-one-lake) sends events from every repository to a central lake over HTTPS, inside or outside the organization. `adc install claude-code` adds the skill and hooks to Claude Code.
 - **Single binary.** No services are required. The only dependency is a TOML parser.
 
 ## Status
@@ -13,7 +15,7 @@
 | --- | --- |
 | 1. Outbox and file sink | Done: envelope, ULIDs, segments, `emit`, `ship`, `status`, `import`, `replay`, `validate`, `tail`, redaction |
 | 2. HTTP sink | Done: batching, backoff, `Retry-After`, per-sink offsets, HMAC, dead letters, and a reference receiver (`adc receive`) |
-| 3. Producers | Not started; see [Integrations](#integrations) for the intended calls |
+| 3. Producers | Claude Code: done (`adc install claude-code`: fact skill and session hooks). `facts.py`: history imports; see [Integrations](#integrations) for the live switch-over |
 | 4. Kafka sink | Config is accepted and validated; shipping to Kafka returns "not available yet". [duckgraphlake](#duckgraphlake) already ingests over HTTP. |
 
 `TestParallelWorktrees` covers three worktrees emitting at the same time: one gap-free stream, every event delivered to the lake once, and each worktree's log holding only its own branch.
@@ -49,14 +51,73 @@ adc status
 | `adc import <file\|->` | Wraps an existing log. `facts.py` lines get ids derived from their content; CloudEvents lines keep their own id. A second run adds nothing. |
 | `adc validate [file\|-] [--strict]` | With no file, checks `.adc.toml` (including inline secrets) and every outbox event. With a file, checks each JSONL envelope. |
 | `adc tail [--type fact.*] [-n 10] [--follow=false] [--format short]` | Prints outbox events as they arrive. |
+| `adc fact add\|batch\|link\|unlink\|set\|show\|list\|types` | Records and reads facts. See [Traceability](#traceability-facts-agents-record). |
+| `adc install claude-code [--project]` / `adc uninstall claude-code` | Adds (or removes) the `adc-facts` skill and the session hooks in `~/.claude/` (or this repository's `.claude/`). Other hooks stay as they are, and a backup of `settings.json` is kept. |
+| `adc hook claude-code` | Run by the hooks: records a `session.*` event from the hook's JSON. It never fails the agent and prints nothing on stdout. |
 | `adc receive --out lake.jsonl [--auth env:VAR] [--hmac env:VAR]` | Runs the reference HTTP receiver. |
-| `adc init [--source URI]` | Writes a starter config. |
+| `adc init [--source URI]` | Writes a starter `.adc.toml`. |
+| `adc init --user --lake URL` | Writes the user config, which applies in every repository. |
+| `adc ship --background` | Starts a detached `ship --once --quiet` and returns at once. |
 
 Flags may come before or after positional arguments.
 
+## Traceability: facts agents record
+
+A business user wants to know what was asked, how the agent read it, and what was built and tested. Agents record that as facts while they work, using the vocabulary of RoosterV2's `facts.py`:
+
+| Type | Prefix | Statuses (first is the default) |
+| --- | --- | --- |
+| source (prompt, PRD, ticket) | SRC | active, outdated |
+| persona | PER | active, retired |
+| requirement | REQ | accepted, proposed, built, verified, deferred, dropped, superseded |
+| rule (tag security rules `security`) | RUL | accepted, proposed, built, verified, dropped, superseded |
+| decision, assumption, question | DEC, ASM, QST | accepted… / open, confirmed, rejected / open, answered, parked |
+| component | CMP | planned, built, removed |
+| test | TST | planned, passing, failing, skipped, superseded |
+| milestone, slice, integration, risk | MIL, SLC, INT, RSK | see `adc fact types` |
+
+Links read "FROM rel TO": `derived_from`, `refines`, `part_of`, `implements`, `verifies`, `depends_on`, `constrains`, `decided_by`, `assumes`, `answers`, `concerns`, `supersedes`, `mitigates`, `relates_to`. Another project's fact is named by its global id, for example `adc://github.com/acme/ledger#REQ-001`.
+
+```sh
+adc fact batch - <<'JSON'          # an agent's reading of a PRD, in one call
+{"facts": [
+  {"alias": "prd", "type": "source", "title": "Invoicing PRD v2", "anchors": ["docs/prd.md"]},
+  {"alias": "void", "type": "requirement", "title": "A clerk can void an issued invoice",
+   "body": "Read as: voiding keeps the invoice; nothing is deleted.", "links": ["derived_from:@prd"]},
+  {"type": "rule", "title": "Only the owner or a manager may void", "tags": ["security"], "links": ["constrains:@void"]}
+]}
+JSON
+adc fact add component "Invoicing module" -a src/invoicing/ -l implements:REQ-001 -l implements:RUL-001
+adc fact add test "Void keeps history" -a src/invoicing/void_test.go -l verifies:REQ-001
+adc fact set TST-001 -s passing
+adc fact set REQ-001 -s verified
+adc fact show REQ-001               # its links, and what links to it
+```
+
+Each change is one event: `fact.added` (the whole fact), `fact.changed` (`{"status":{"from","to"}}`, title, body, tags, anchors), `fact.linked` and `fact.unlinked`. Types, statuses, relations and link targets are checked before anything is written. A fact book next to the outbox (`<git dir>/adc/facts.json`) allocates ids and checks links without asking the lake. It is shared by every worktree of the clone, and `adc import` of `facts.py` history seeds it.
+
+The `adc-facts` skill that `adc install claude-code` writes teaches agents when to record what: the reading of a prompt or PRD at the start, components as they are built, tests as they are written and run. Its example is tested (`TestSkillExampleWorks`).
+
+## Every agent, one lake
+
+The user config (`~/.config/adc/config.toml`, `%AppData%\adc\config.toml` on Windows, or `ADC_USER_CONFIG`) applies in every repository, so one file sends every agent's events to a central lake:
+
+```sh
+adc init --user --lake https://lake.example.com/events/adc
+echo "$TOKEN" > ~/.config/adc/lake-token && chmod 600 ~/.config/adc/lake-token
+adc install claude-code
+```
+
+- **In a repository without `.adc.toml`,** the source comes from the git remote (`git@github.com:Acme/Billing.git` becomes `adc://github.com/acme/billing`), and the outbox is the clone's shared one. Outside git, the outbox lives under `~/.local/state/adc/`.
+- **In a repository with `.adc.toml`,** the user's sinks are added to the repository's own; a repository sink with the same name wins. A repository sets `project.user_sinks = false` to use only its own sinks, or `project.enabled = false` to record nothing.
+- **Secrets** are referenced as `env:NAME` or `file:PATH`. A file must be readable only by its owner. It is read on every request, and it reaches the background ships that hooks start, which an environment variable set in another shell would not.
+- **Content per lake:** `content = "metadata"` (the default for http sinks) leaves prompt and tool text out of `session.*` events and marks them `content_omitted`. `content = "full"` (the default for file sinks) sends it. Facts are always sent whole. The outbox keeps everything, so a lake can be switched to `full` and refilled with `adc replay`.
+
+Claude Code's hooks record `session.started`, `session.prompted` (`prompt_chars`, and the prompt under `content`), `session.turn_ended`, `session.subagent_ended` and `session.ended`, with the Claude Code session id. When a turn ends, they start a background ship, so the agent never waits on the network.
+
 ## Configuration
 
-`.adc.toml` lives at the repository root and is committed. `adc` finds it by searching upward from the working directory; `--config` or `ADC_CONFIG` overrides the search. Keep secrets out of this file: `auth` and `hmac` name environment variables, and loading fails if a value looks like a token or key.
+`.adc.toml` lives at the repository root and is committed. `adc` finds it by searching upward from the working directory; `--config` or `ADC_CONFIG` overrides the search. Keep secrets out of this file: `auth` and `hmac` reference them as `env:NAME` or `file:PATH`, and loading fails if a value looks like a token or key. The [user config](#every-agent-one-lake) adds sinks for every repository.
 
 ```toml
 [project]
@@ -92,6 +153,7 @@ auth = "env:ADC_HTTP_TOKEN"   # sent as Authorization: Bearer
 hmac = "env:ADC_HMAC_KEY"     # X-Adc-Signature: sha256=<hex of the body>
 # timeout_s = 30
 # allow_http = false          # plain http is refused except for loopback hosts
+# content = "metadata"       # http default: session events without prompt/tool text; "full" sends it
 
 [[sink]]
 name = "kafka"
@@ -185,12 +247,12 @@ Agents often work in parallel: in several worktrees of one clone, or in separate
 [[sink]]
 name = "lake"
 kind = "http"
-url = "http://127.0.0.1:9495/events/adc.events"   # https off loopback
-auth = "env:DUCKGRAPHLAKE_TOKEN"
+url = "http://127.0.0.1:9495/events/adc"   # https off loopback
+auth = "file:~/.config/adc/lake-token"
 key = "source"
 ```
 
-What arrives, in table `"local__adc.events"`:
+What arrives, in table `local__adc`:
 
 - **Value:** the event's `data`, re-encoded compactly (`facts/events.jsonl` keeps the exact bytes through the file sink).
 - **Headers:** every attribute as a `ce_*` header: `ce_id`, `ce_source`, `ce_type`, `ce_subject`, `ce_time`, `ce_dataschema`, and `ce_adcsession`, `ce_adcactor`, `ce_adcbranch`, `ce_adccommit`, `ce_adctool`, `ce_adcclassification`, `ce_adcworktree`, `ce_adcstream`, `ce_adcseq`.
@@ -199,25 +261,40 @@ What arrives, in table `"local__adc.events"`:
 
 Four things to know:
 
-1. **The lake keeps duplicates.** Delivery is at-least-once, and `/events` stores a resent event again. Read through a view that keeps the first record per `ce_id`:
-
-   ```sql
-   CREATE OR REPLACE VIEW adc_events AS
-   SELECT warpstream.headers['ce_id'] AS id, warpstream.headers['ce_source'] AS source,
-          warpstream.headers['ce_type'] AS type, warpstream.headers['ce_subject'] AS subject,
-          CAST(warpstream.headers['ce_time'] AS TIMESTAMPTZ) AS time,
-          warpstream.headers['ce_adcsession'] AS session, warpstream.headers['ce_adcactor'] AS actor,
-          warpstream.headers['ce_adcbranch'] AS branch, warpstream.headers['ce_adccommit'] AS commit,
-          warpstream.headers['ce_adcworktree'] AS worktree, warpstream.headers['ce_adcstream'] AS stream,
-          CAST(warpstream.headers['ce_adcseq'] AS BIGINT) AS seq,
-          CAST(decode(warpstream.value) AS JSON) AS data
-   FROM "local__adc.events"
-   QUALIFY row_number() OVER (PARTITION BY warpstream.headers['ce_id'] ORDER BY warpstream."offset") = 1;
-   ```
-
-2. **The event views lack provenance.** The schema is the first segment of `ce_source`, so every `adc://…` project shares schema `adc`. The views have no source, session, branch or commit column. Use `adc_events`, or `warpstream.headers`, to tell projects and agents apart.
+1. **The lake keeps duplicates.** Delivery is at-least-once, and `/events` stores a resent event again. The [traceability views](#traceability-in-the-lake) keep the first record per `ce_id`.
+2. **The event views lack provenance.** The schema is the first segment of `ce_source`, so every `adc://…` project shares schema `adc`. The views have no source, session, branch or commit column. Use `trace.events`, or `warpstream.headers`, to tell projects and agents apart.
 3. **One bad event refuses the whole batch with 400.** `adc` then resends that batch one event at a time.
 4. **The lake answers 400 for problems that aren't the event's fault**, such as the Kafka endpoint being off. `adc` would then dead-letter good events after three tries.
+
+### Traceability in the lake
+
+[`lake/duckgraphlake/adc_views.sql`](lake/duckgraphlake/adc_views.sql) builds views in schema `trace` over `local__adc`. Apply it with `psql -h <lake> -p 5433 -U dev lake -f adc_views.sql` once the topic has events.
+
+| View | What it holds |
+| --- | --- |
+| `trace.events` | Every event once, with provenance columns, and `facts.py` payloads unwrapped |
+| `trace.facts` | Each fact's current state per project: type, title, status, body, tags, anchors, sessions |
+| `trace.links`, `trace.lineage` | Current links (added, minus removed), within and across projects, with both ends' title and status |
+| `trace.requirement_trace` | Per requirement and rule: the agent's interpretation, sources, personas, constraining rules, components, tests and their status, `implemented`, `tested`, and a `trace_state` |
+| `trace.coverage` | Per project: active, implemented, implemented and tested, failing, untested, security rules |
+| `trace.sessions` | Agent sessions: agent, branch, prompts, facts recorded |
+| `trace.conflicts` | One id added with different titles by two clones of a project (see the open questions) |
+
+```sql
+SELECT project, id, title, trace_state, components, tests
+FROM trace.requirement_trace WHERE security OR kind = 'requirement' ORDER BY project, id;
+```
+
+```
+ project                       | id      | title                                | trace_state            | components                           | tests
+ adc://github.com/acme/billing | REQ-001 | A clerk can void an issued invoice   | implemented and tested | [CMP-001 Invoicing module [built]]   | [TST-001 Void keeps history [passing]]
+ adc://github.com/acme/billing | REQ-002 | Manager sees a monthly void report   | not implemented        | [CMP-002 Reports page [planned]]     | [TST-003 Report totals [planned]]
+ adc://github.com/acme/billing | RUL-001 | Only the owner or a manager may void | implemented and tested | [CMP-001 Invoicing module [built]]   | [TST-002 Only owner may void [passing]]
+ adc://github.com/acme/billing | RUL-002 | Every void is audit-logged           | not implemented        | []                                   | []
+ adc://github.com/acme/ledger  | REQ-001 | Ledger accepts invoice postings      | implemented and tested | [CMP-001 Posting API [built]]        | [TST-001 Posting round-trip [passing]]
+```
+
+The views were checked on duckgraphlake 3f2fcc7 with two projects recorded through real Claude Code hooks, and with RoosterV2's 311-event history: 24 requirements implemented and tested, 18 of 22 rules tested and 4 untested. That matches a separate fold of the log. A full replay of one sink (24 duplicates) left every count unchanged.
 
 ## Integrations
 
@@ -244,20 +321,13 @@ def event(kind, fid, data):
 
 Before switching, run `adc import facts/events.jsonl` once. That loads the history into the outbox and moves the `repo-log` sink past it, so no line is written twice.
 
-### Claude Code hooks
+### Claude Code
 
-In `.claude/settings.json`:
-
-```json
-{
-  "hooks": {
-    "SessionStart": [{"hooks": [{"type": "command", "command": "adc emit session.started --data @- >/dev/null && adc ship --once --quiet || true"}]}],
-    "Stop":         [{"hooks": [{"type": "command", "command": "adc emit session.ended --data @- >/dev/null && adc ship --once --quiet || true"}]}]
-  }
-}
+```sh
+adc install claude-code            # user-wide; --project writes this repository's .claude/
 ```
 
-The hook's JSON input (session id, cwd, …) becomes the event's `data`.
+This writes `~/.claude/skills/adc-facts/SKILL.md` and adds hooks for `SessionStart`, `UserPromptSubmit`, `Stop`, `SubagentStop` and `SessionEnd` to `~/.claude/settings.json`. Each hook runs `adc hook claude-code`. Running it again changes nothing, and `adc uninstall claude-code` removes exactly what it added. The hooks record nothing in a repository that opts out, or when there is neither a user config nor an `.adc.toml`.
 
 ### Go library
 
@@ -278,8 +348,10 @@ e, err := c.Emit("gate.passed", map[string]any{"kind": "verify", "errors": 0},
 | `sink` | File and HTTP sinks |
 | `ship` | Per-sink and per-worktree offsets, locks, backoff, dead letters, replay, status, worktree registry |
 | `receiver` | Reference HTTP receiver |
-| `adc` | Producer library: emit, import |
-| `internal/cli`, `cmd/adc` | The command line |
+| `facts` | Fact vocabulary (types, statuses, relations) and the fact book |
+| `adc` | Producer library: emit, import, facts |
+| `internal/cli`, `cmd/adc` | The command line, the Claude Code hook, installer and skill (`internal/cli/assets/SKILL.md`) |
+| `lake/duckgraphlake` | Traceability views for the lake |
 | `internal/gitinfo`, `internal/ids`, `internal/lock` | git queries, on-disk ids, file locks |
 
 ## Open questions from the proposal: what this code assumes
@@ -287,3 +359,4 @@ e, err := c.Emit("gate.passed", map[string]any{"kind": "verify", "errors": 0},
 - **Default classification** is `internal`. Shipping is never refused for a missing label.
 - **Session id outside Claude Code**: set `ADC_SESSION` (for CI, the run id is a good choice). Otherwise it is left empty.
 - **Kafka** waits for phase 4. Use HTTP first, as the proposal recommends.
+- **Fact ids across clones.** The fact book is per clone, so it is shared by worktrees but not between two people's clones of one repository. Each clone counts from REQ-001, and `trace.conflicts` shows where two clones added different facts under one id. Seeding the book from a tracked log (`adc import`) avoids this today; a lasting fix is still open.
