@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -42,8 +41,8 @@ type HTTP struct {
 	name    string
 	url     string
 	keyBy   string // "source": send ?key=<event source>
-	authEnv string
-	hmacEnv string
+	authRef string // env:NAME or file:PATH
+	hmacRef string
 	ua      string
 	client  *http.Client
 }
@@ -68,8 +67,8 @@ func NewHTTP(s *config.Sink, userAgent string) (*HTTP, error) {
 		name:    s.Name,
 		url:     s.URL,
 		keyBy:   s.Key,
-		authEnv: strings.TrimPrefix(s.Auth, "env:"),
-		hmacEnv: strings.TrimPrefix(s.HMAC, "env:"),
+		authRef: s.Auth,
+		hmacRef: s.HMAC,
 		ua:      userAgent,
 		client:  &http.Client{Timeout: time.Duration(s.TimeoutS) * time.Second},
 	}, nil
@@ -139,17 +138,17 @@ func (h *HTTP) Send(ctx context.Context, evs []*event.Event) (map[string]string,
 	}
 	req.Header.Set("Content-Type", BatchContentType)
 	req.Header.Set("User-Agent", h.ua)
-	if h.authEnv != "" {
-		tok := os.Getenv(h.authEnv)
-		if tok == "" {
-			return nil, &Error{Err: fmt.Errorf("environment variable %s is empty", h.authEnv)}
+	if h.authRef != "" {
+		tok, err := config.ResolveSecret(h.authRef)
+		if err != nil {
+			return nil, &Error{Err: fmt.Errorf("auth: %w", err)}
 		}
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
-	if h.hmacEnv != "" {
-		key := os.Getenv(h.hmacEnv)
-		if key == "" {
-			return nil, &Error{Err: fmt.Errorf("environment variable %s is empty", h.hmacEnv)}
+	if h.hmacRef != "" {
+		key, err := config.ResolveSecret(h.hmacRef)
+		if err != nil {
+			return nil, &Error{Err: fmt.Errorf("hmac: %w", err)}
 		}
 		req.Header.Set(SignatureHeader, Sign([]byte(key), body))
 	}

@@ -38,8 +38,13 @@ Inspect:
   tail              print outbox events as they arrive
   validate [file]   check the config and events against the envelope rules
 
+Agents:
+  install claude-code   add the fact skill and session hooks to Claude Code (--project: this repo only)
+  uninstall claude-code remove them
+  hook claude-code      record a session event from a Claude Code hook (run by the hooks)
+
 Other:
-  init              write a starter .adc.toml
+  init              write a starter .adc.toml (--user --lake URL: the user config, for every repo)
   receive           run the reference HTTP receiver (for tests and small lakes)
   version           print the version
 
@@ -50,6 +55,7 @@ Environment:
   ADC_DISABLED=1    make emit a no-op
   ADC_SESSION, ADC_ACTOR, ADC_COMMIT, ADC_TOOL   override detected provenance
   ADC_CONFIG        path to .adc.toml (default: searched upwards from the current directory)
+  ADC_USER_CONFIG   path to the user config (default ~/.config/adc/config.toml)
 `
 
 // Env carries the process environment, so tests can substitute it.
@@ -74,17 +80,20 @@ func Run(env Env, args []string) int {
 		return 2
 	}
 	cmds := map[string]func(Env, []string) error{
-		"emit":     cmdEmit,
-		"fact":     cmdFact,
-		"import":   cmdImport,
-		"ship":     cmdShip,
-		"daemon":   cmdDaemon,
-		"replay":   cmdReplay,
-		"status":   cmdStatus,
-		"tail":     cmdTail,
-		"validate": cmdValidate,
-		"init":     cmdInit,
-		"receive":  cmdReceive,
+		"emit":      cmdEmit,
+		"fact":      cmdFact,
+		"hook":      cmdHook,
+		"install":   cmdInstall,
+		"uninstall": cmdUninstall,
+		"import":    cmdImport,
+		"ship":      cmdShip,
+		"daemon":    cmdDaemon,
+		"replay":    cmdReplay,
+		"status":    cmdStatus,
+		"tail":      cmdTail,
+		"validate":  cmdValidate,
+		"init":      cmdInit,
+		"receive":   cmdReceive,
 		"version": func(e Env, _ []string) error {
 			fmt.Fprintln(e.Stdout, "adc", adc.Version)
 			return nil

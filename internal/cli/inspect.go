@@ -16,6 +16,7 @@ import (
 
 	"github.com/ako/mxadec/config"
 	"github.com/ako/mxadec/event"
+	"github.com/ako/mxadec/internal/gitinfo"
 )
 
 func cmdTail(env Env, args []string) error {
@@ -158,7 +159,13 @@ func cmdValidate(env Env, args []string) error {
 		if err != nil {
 			return err // Load already checks the config, including for secrets
 		}
-		fmt.Fprintf(env.Stdout, "%s: ok\n", cfg.File)
+		name := cfg.File
+		if name == "" {
+			name = cfg.UserFile + " (user config, source " + cfg.Project.Source + ")"
+		} else if cfg.UserFile != "" {
+			name += " with " + cfg.UserFile
+		}
+		fmt.Fprintf(env.Stdout, "%s: ok\n", name)
 		c, err := openClient(env, *cfgPath)
 		if err != nil {
 			return err
@@ -180,29 +187,20 @@ func cmdValidate(env Env, args []string) error {
 	return nil
 }
 
-var remoteRe = regexp.MustCompile(`^(?:[a-z+]+://)?(?:[^@/]+@)?([^/:]+)(?::\d+)?[:/](.+?)(?:\.git)?/?$`)
-
 // SourceFromRemote turns a git remote URL into an adc source URI.
-func SourceFromRemote(remote string) string {
-	m := remoteRe.FindStringSubmatch(strings.TrimSpace(remote))
-	if m == nil {
-		return ""
-	}
-	host, p := strings.ToLower(m[1]), m[2]
-	// Proxied remotes such as http://proxy@127.0.0.1:port/git/owner/repo.
-	if host == "127.0.0.1" || host == "localhost" {
-		p = strings.TrimPrefix(p, "git/")
-		host = "github.com"
-	}
-	return "adc://" + host + "/" + strings.ToLower(p)
-}
+func SourceFromRemote(remote string) string { return gitinfo.SourceFromRemote(remote) }
 
 func cmdInit(env Env, args []string) error {
 	fs, _ := flags(env, "init", "init [--source adc://host/owner/repo] [--force]")
 	source := fs.String("source", "", "project source URI; default derived from the git origin remote")
 	force := fs.Bool("force", false, "overwrite an existing .adc.toml")
+	user := fs.Bool("user", false, "write the user config, which applies in every repository, instead")
+	lake := fs.String("lake", "", "with --user: the lake's event endpoint, e.g. https://lake.example.com/events/adc")
 	if _, err := parse(fs, args); err != nil {
 		return err
+	}
+	if *user {
+		return initUser(env, *lake, *force)
 	}
 	root := env.Dir
 	if out, err := gitOut(env.Dir, "rev-parse", "--show-toplevel"); err == nil {
@@ -248,4 +246,29 @@ func gitOut(dir string, args ...string) (string, error) {
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	return strings.TrimSpace(string(out)), err
+}
+
+func initUser(env Env, lake string, force bool) error {
+	if lake == "" {
+		return fmt.Errorf("--user needs --lake URL, the lake's event endpoint")
+	}
+	if !strings.HasPrefix(lake, "https://") && !strings.HasPrefix(lake, "http://") {
+		return fmt.Errorf("--lake %q must be an http(s) URL", lake)
+	}
+	p := config.UserFile()
+	if p == "" {
+		return fmt.Errorf("no home directory; set ADC_USER_CONFIG")
+	}
+	if _, err := os.Stat(p); err == nil && !force {
+		return fmt.Errorf("%s exists; use --force to overwrite", p)
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	tok := filepath.ToSlash(filepath.Join(filepath.Dir(p), "lake-token"))
+	if err := os.WriteFile(p, []byte(fmt.Sprintf(config.UserTemplate, lake, tok)), 0o644); err != nil {
+		return err
+	}
+	fmt.Fprintf(env.Stdout, "wrote %s (lake %s)\nPut the lake's token in %s, readable only by you (chmod 600).\n", p, lake, tok)
+	return nil
 }

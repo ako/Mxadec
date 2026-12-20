@@ -34,8 +34,11 @@ type Config struct {
 
 	// Root is the directory holding .adc.toml; relative paths resolve against it.
 	Root string `toml:"-"`
-	// File is the path of the loaded file.
+	// File is the path of the loaded file; empty when the config comes
+	// from the user config alone.
 	File string `toml:"-"`
+	// UserFile is the user config merged in, if any.
+	UserFile string `toml:"-"`
 
 	outboxDir  string
 	shared     bool
@@ -46,6 +49,10 @@ type Config struct {
 type Project struct {
 	Source         string `toml:"source"`
 	Classification string `toml:"classification"`
+	// Enabled = false turns adc off for the repository, user config included.
+	Enabled *bool `toml:"enabled"`
+	// UserSinks = false keeps the user config's sinks out of the repository.
+	UserSinks *bool `toml:"user_sinks"`
 }
 
 // Outbox configures local storage.
@@ -89,6 +96,14 @@ type Sink struct {
 	HMAC      string `toml:"hmac"`       // env:VAR holding the signing key
 	TimeoutS  int    `toml:"timeout_s"`  // request timeout, default 30
 	AllowHTTP bool   `toml:"allow_http"` // permit plain http (loopback is always allowed)
+
+	// Content is "full" or "metadata": with metadata, the prompt and tool
+	// text under data.content of session events is left out. Default full
+	// for file sinks, metadata for http and kafka. Facts are always whole.
+	Content string `toml:"content"`
+
+	// FromUser marks a sink defined in the user config.
+	FromUser bool `toml:"-"`
 
 	// kafka; Key also applies to http ("source": sent as ?key=)
 	Brokers []string `toml:"brokers"`
@@ -146,15 +161,42 @@ func Load(path string) (*Config, error) {
 }
 
 // Discover finds and loads the config for dir, or the explicit path if given.
+//
+// Without an explicit file it merges in the user config (see UserFile):
+// a repository with .adc.toml also gets the user's sinks, and one without
+// gets a config built from the user config alone. It returns ErrNotFound
+// when there is neither, and ErrOptedOut when .adc.toml sets
+// project.enabled = false.
 func Discover(dir, explicit string) (*Config, error) {
 	if explicit != "" {
 		return Load(explicit)
 	}
-	p, err := Find(dir)
+	u, err := loadUser()
 	if err != nil {
 		return nil, err
 	}
-	return Load(p)
+	p, err := Find(dir)
+	if errors.Is(err, ErrNotFound) && u != nil {
+		return forDir(dir, u)
+	}
+	if err != nil {
+		return nil, err
+	}
+	c, err := Load(p)
+	if err != nil {
+		return nil, err
+	}
+	if c.Project.Enabled != nil && !*c.Project.Enabled {
+		return nil, ErrOptedOut
+	}
+	if u != nil && c.UserSinks() {
+		c.mergeUser(u)
+		c.applyDefaults()
+		if err := c.Check(); err != nil {
+			return nil, fmt.Errorf("%s with %s: %w", p, c.UserFile, err)
+		}
+	}
+	return c, nil
 }
 
 func (c *Config) applyDefaults() {
@@ -171,6 +213,9 @@ func (c *Config) applyDefaults() {
 		s := &c.Sinks[i]
 		switch s.Kind {
 		case "file":
+			if s.Content == "" {
+				s.Content = "full"
+			}
 			if s.Format == "" {
 				s.Format = "envelope"
 			}
@@ -194,6 +239,9 @@ func (c *Config) applyDefaults() {
 		}
 		if s.MaxClassification == "" {
 			s.MaxClassification = "internal"
+		}
+		if s.Content == "" {
+			s.Content = "metadata"
 		}
 	}
 }
@@ -228,6 +276,9 @@ func (c *Config) Check() error {
 				add("%s: name must not contain slashes or spaces", where)
 			}
 		}
+		if s.Content != "full" && s.Content != "metadata" {
+			add("%s: content %q must be full or metadata", where, s.Content)
+		}
 		if _, ok := levels[s.MaxClassification]; !ok {
 			add("%s: max_classification %q must be public, internal or confidential", where, s.MaxClassification)
 		}
@@ -250,8 +301,8 @@ func (c *Config) Check() error {
 				add("%s: key %q must be source (sent as ?key=, e.g. for duckgraphlake's /events endpoint) or unset", where, s.Key)
 			}
 			for k, v := range map[string]string{"auth": s.Auth, "hmac": s.HMAC} {
-				if v != "" && !strings.HasPrefix(v, "env:") {
-					add("%s: %s must name an environment variable as env:NAME, never hold the secret itself", where, k)
+				if v != "" && !ValidSecretRef(v) {
+					add("%s: %s must reference the secret as env:NAME or file:PATH, never hold it itself", where, k)
 				}
 			}
 		case "kafka":
@@ -305,6 +356,11 @@ func findSecret(v reflect.Value, path string) string {
 
 // Abs resolves a path relative to the config root.
 func (c *Config) Abs(p string) string {
+	if rest, ok := strings.CutPrefix(p, "~/"); ok {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, rest)
+		}
+	}
 	if filepath.IsAbs(p) {
 		return p
 	}
@@ -345,7 +401,7 @@ func (c *Config) WorktreeID() (string, error) {
 	}
 	dir := gitinfo.GitDir(c.Root)
 	if dir == "" {
-		dir = filepath.Join(c.Root, ".adc")
+		dir = filepath.Dir(c.OutboxDir())
 	}
 	p := filepath.Join(dir, "adc-worktree-id")
 	id, err := ids.ReadOrCreate(p)

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -381,6 +382,31 @@ func wants(sc *config.Sink, projectClass, worktree string, e *event.Event) bool 
 	return false
 }
 
+// withContent leaves out data.content, the prompt and tool text of
+// session events, for a sink with content = "metadata". Facts are always
+// sent whole. The event keeps its id, so offsets and dedupe are unchanged.
+func withContent(sc *config.Sink, e *event.Event) *event.Event {
+	if sc.Content != "metadata" || !strings.HasPrefix(event.ShortType(e.Type), "session.") {
+		return e
+	}
+	var m map[string]json.RawMessage
+	if json.Unmarshal(e.Data, &m) != nil {
+		return e
+	}
+	if _, ok := m["content"]; !ok {
+		return e
+	}
+	delete(m, "content")
+	m["content_omitted"] = json.RawMessage("true")
+	b, err := json.Marshal(m)
+	if err != nil {
+		return e
+	}
+	c := *e
+	c.Data = b
+	return &c
+}
+
 // drain ships until the sink is caught up or an error stops it. State is
 // saved after every batch.
 func (s *Shipper) drain(ctx context.Context, sc *config.Sink, sk sink.Sink, st *State) error {
@@ -407,7 +433,7 @@ func (s *Shipper) drain(ctx context.Context, sc *config.Sink, sk sink.Sink, st *
 		var send []*event.Event
 		for _, e := range evs {
 			if wants(sc, s.Cfg.Project.Classification, wt, e) {
-				send = append(send, e)
+				send = append(send, withContent(sc, e))
 			}
 		}
 		rejected := map[string]string{}

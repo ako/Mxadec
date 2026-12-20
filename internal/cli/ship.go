@@ -28,8 +28,12 @@ func cmdShip(env Env, args []string) error {
 	once := fs.Bool("once", false, "make one pass and exit, without retrying (for hooks and CI)")
 	maxWait := fs.Duration("max-wait", 0, "without --once: give up retrying after this long (0 = no limit)")
 	quiet := fs.Bool("quiet", false, "print nothing when all goes well")
+	bg := fs.Bool("background", false, "start a detached 'ship --once --quiet' and return at once (for hooks)")
 	if _, err := parse(fs, args); err != nil {
 		return err
+	}
+	if *bg {
+		return shipInBackground(env.Dir, *cfgPath)
 	}
 	c, err := openClient(env, *cfgPath)
 	if err != nil {

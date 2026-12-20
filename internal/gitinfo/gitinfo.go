@@ -6,6 +6,7 @@ package gitinfo
 import (
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -54,3 +55,20 @@ func TopLevel(dir string) string { return run(dir, "rev-parse", "--show-toplevel
 
 // OriginURL is the URL of the origin remote.
 func OriginURL(dir string) string { return run(dir, "remote", "get-url", "origin") }
+
+var remoteRe = regexp.MustCompile(`^(?:[a-z+]+://)?(?:[^@/]+@)?([^/:]+)(?::\d+)?[:/](.+?)(?:\.git)?/?$`)
+
+// SourceFromRemote turns a git remote URL into an adc source URI.
+func SourceFromRemote(remote string) string {
+	m := remoteRe.FindStringSubmatch(strings.TrimSpace(remote))
+	if m == nil {
+		return ""
+	}
+	host, p := strings.ToLower(m[1]), m[2]
+	// Proxied remotes such as http://proxy@127.0.0.1:port/git/owner/repo.
+	if host == "127.0.0.1" || host == "localhost" {
+		p = strings.TrimPrefix(p, "git/")
+		host = "github.com"
+	}
+	return "adc://" + host + "/" + strings.ToLower(p)
+}

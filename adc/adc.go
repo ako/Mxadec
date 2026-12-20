@@ -46,7 +46,7 @@ func Open(dir, configFile string) (*Client, error) {
 		return &Client{disabled: true}, nil
 	}
 	cfg, err := config.Discover(dir, configFile)
-	if errors.Is(err, config.ErrNotFound) {
+	if errors.Is(err, config.ErrNotFound) || errors.Is(err, config.ErrOptedOut) {
 		return &Client{disabled: true}, nil
 	}
 	if err != nil {
