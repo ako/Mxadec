@@ -1,0 +1,4 @@
+# Embedded assets and fixtures are byte-exact on every platform.
+internal/cli/assets/** text eol=lf
+testdata/** -text
+*.sql text eol=lf

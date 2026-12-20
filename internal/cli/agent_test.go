@@ -56,8 +56,10 @@ func TestClaudeCodeToLake(t *testing.T) {
 	if strings.Count(string(raw), "hook claude-code") != 5 {
 		t.Fatalf("settings: %s", raw)
 	}
-	if _, err := os.Stat(filepath.Join(home, ".claude", "skills", "adc-facts", "SKILL.md")); err != nil {
+	if b, err := os.ReadFile(filepath.Join(home, ".claude", "skills", "adc-facts", "SKILL.md")); err != nil {
 		t.Fatal(err)
+	} else if strings.Contains(string(b), "\r") {
+		t.Fatal("skill written with CRLF line endings")
 	}
 
 	hook := func(ev string, extra map[string]any) {
@@ -165,11 +167,14 @@ func TestInstallKeepsOtherHooks(t *testing.T) {
 // agents copy stays valid.
 func TestSkillExampleWorks(t *testing.T) {
 	dir := factRepo(t)
-	s := claudeSkill
+	s := strings.ReplaceAll(claudeSkill, "\r\n", "\n")
 	i := strings.Index(s, "adc fact batch - <<'JSON'\n")
-	j := strings.Index(s[i:], "\nJSON\n")
-	if i < 0 || j < 0 {
+	if i < 0 {
 		t.Fatal("no batch example in the skill")
+	}
+	j := strings.Index(s[i:], "\nJSON\n")
+	if j < 0 {
+		t.Fatal("batch example in the skill is not closed")
 	}
 	batch := s[i+len("adc fact batch - <<'JSON'\n") : i+j]
 	out := mustRun(t, dir, batch, "fact", "batch", "-")
