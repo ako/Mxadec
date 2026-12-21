@@ -16,8 +16,12 @@
 --   trace.coverage           per project: how many requirements and rules are implemented and tested
 --   trace.sessions           agent sessions: when, which agent, prompts, facts recorded
 --   trace.conflicts          one id added by two clones of a project, with different facts
+--   trace.fact_log           what `adc fact sync` reads
 --
--- Apply with psql (or the web UI) once the topic has events:
+-- Views made over SQL do not survive a restart, so run this as the lake's
+-- init script once the topic has events:
+--   duckgraphlake --init adc_views.sql ...
+-- or apply it to a running lake:
 --   psql -h lake.example.com -p 5433 -U dev lake -f adc_views.sql
 -- For another topic, replace local__adc below.
 
@@ -262,3 +266,11 @@ FROM trace.fact_events
 WHERE type = 'fact.added'
 GROUP BY source, fact_id
 HAVING count(DISTINCT stream) > 1 AND count(DISTINCT data->>'title') > 1;
+
+-- What `adc fact sync` reads: every fact event of a project, with
+-- facts.py payloads unwrapped. Grant agents' tokens read on this view
+-- alone: [[scopes]] read = ["trace.fact_log"].
+CREATE OR REPLACE VIEW trace.fact_log AS
+SELECT id, source, type, subject, time, stream, seq, CAST(data AS VARCHAR) AS data
+FROM trace.events
+WHERE type LIKE 'fact.%' OR type LIKE 'assumption.%';

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/ako/mxadec/adc"
 	"github.com/ako/mxadec/facts"
@@ -26,6 +28,7 @@ Usage:
   adc fact show <id>              a fact, its links, and what links to it
   adc fact list [--type T] [--status S] [--tag T] [--json]
   adc fact types                  the fact types, statuses and relations
+  adc fact sync [--sink NAME]     read other clones' facts from the lake, so ids continue after theirs
 
 A link reads "FROM <rel> TO": "TST-003 verifies REQ-007". Another
 project's fact is named by its global id: adc://github.com/acme/billing#REQ-004.
@@ -45,6 +48,7 @@ func cmdFact(env Env, args []string) error {
 		"show":   cmdFactShow,
 		"list":   cmdFactList,
 		"types":  cmdFactTypes,
+		"sync":   cmdFactSync,
 	}
 	switch args[0] {
 	case "-h", "--help", "help":
@@ -120,6 +124,7 @@ func cmdFactAdd(env Env, args []string) error {
 	source := fs.String("source", "", "quote or reference from the source it came from")
 	id := fs.String("id", "", "use this id instead of allocating one")
 	asJSON := fs.Bool("json", false, "print the fact as JSON")
+	noSync := fs.Bool("no-sync", false, "do not read other clones' facts from the lake first")
 	prov := provFlags(fs)
 	pos, err := parse(fs, args)
 	if err != nil {
@@ -141,6 +146,9 @@ func cmdFactAdd(env Env, args []string) error {
 	c, err := factClient(env, *cfgPath)
 	if err != nil {
 		return err
+	}
+	if !*noSync && spec.ID == "" {
+		syncBeforeAdd(env, c)
 	}
 	added, err := c.AddFacts([]adc.FactSpec{spec}, prov.options())
 	if err != nil {
@@ -168,6 +176,7 @@ type batchFile struct {
 func cmdFactBatch(env Env, args []string) error {
 	fs, cfgPath := flags(env, "fact batch", "fact batch <file|-> [flags]")
 	asJSON := fs.Bool("json", false, "print the added facts as JSON")
+	noSync := fs.Bool("no-sync", false, "do not read other clones' facts from the lake first")
 	prov := provFlags(fs)
 	pos, err := parse(fs, args)
 	if err != nil {
@@ -206,6 +215,9 @@ func cmdFactBatch(env Env, args []string) error {
 	}
 	o := prov.options()
 	var added []*facts.Fact
+	if len(bf.Facts) > 0 && !*noSync {
+		syncBeforeAdd(env, c)
+	}
 	if len(bf.Facts) > 0 {
 		if added, err = c.AddFacts(bf.Facts, o); err != nil {
 			return err
@@ -491,4 +503,72 @@ func printJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
+}
+
+// SyncMaxAge is how old the last sync may be before adding a fact syncs
+// again; SyncTimeout bounds that sync, so an agent never waits long.
+var (
+	SyncMaxAge  = 10 * time.Minute
+	SyncTimeout = 5 * time.Second
+)
+
+// syncBeforeAdd reads other clones' facts when the last sync is stale, so
+// new ids continue after theirs. Failing is not an error: the fact is
+// still recorded, and a clash shows in trace.conflicts and the next sync.
+func syncBeforeAdd(env Env, c *adc.Client) {
+	ctx, cancel := context.WithTimeout(env.Ctx, SyncTimeout)
+	defer cancel()
+	res, err := c.SyncIfStale(ctx, SyncMaxAge)
+	if err != nil {
+		fmt.Fprintf(env.Stderr, "adc fact: could not read other clones' facts (%v); new ids may clash with theirs\n", err)
+		return
+	}
+	if res != nil {
+		for _, cf := range res.NewConflicts {
+			fmt.Fprintf(env.Stderr, "adc fact: %s here is %q, but another clone added %q under that id\n", cf.ID, cf.Ours, cf.Theirs)
+		}
+	}
+}
+
+func cmdFactSync(env Env, args []string) error {
+	fs, cfgPath := flags(env, "fact sync", "fact sync [--sink NAME] [--quiet] [--json]")
+	only := fs.String("sink", "", "read from this sink; default the first with sync set")
+	quiet := fs.Bool("quiet", false, "print only conflicts and errors")
+	asJSON := fs.Bool("json", false, "print the result as JSON")
+	if _, err := parse(fs, args); err != nil {
+		return err
+	}
+	c, err := factClient(env, *cfgPath)
+	if err != nil {
+		return err
+	}
+	res, err := c.Sync(env.Ctx, *only)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(env.Stdout, res)
+	}
+	if !*quiet {
+		fmt.Fprintf(env.Stdout, "%s: %d fact events in the lake; applied %d from %d other clone(s), %d new fact(s)\n",
+			res.Sink, res.Read, res.Applied, res.Clones, len(res.NewFacts))
+		if len(res.NewFacts) > 0 {
+			fmt.Fprintf(env.Stdout, "  new: %s\n", strings.Join(res.NewFacts, " "))
+		}
+	}
+	if len(res.Conflicts) > 0 {
+		fmt.Fprintf(env.Stderr, "%d id(s) used by another clone for a different fact:\n", len(res.Conflicts))
+		for _, cf := range res.Conflicts {
+			fmt.Fprintf(env.Stderr, "  %s  here: %q  clone %s: %q (%s)\n", cf.ID, cf.Ours, short(cf.Stream), cf.Theirs, cf.At)
+		}
+		fmt.Fprintln(env.Stderr, "Their events about these ids are left out here; trace.conflicts shows them in the lake.")
+	}
+	return nil
+}
+
+func short(s string) string {
+	if len(s) > 8 {
+		return s[:8]
+	}
+	return s
 }

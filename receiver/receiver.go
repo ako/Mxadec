@@ -15,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"strings"
 	"sync"
 
@@ -83,9 +84,9 @@ func (r *Receiver) Seen() int {
 }
 
 func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	if req.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+	if req.Method != http.MethodPost && req.Method != http.MethodGet {
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "GET or POST only", http.StatusMethodNotAllowed)
 		return
 	}
 	if r.Token != "" {
@@ -94,6 +95,10 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			http.Error(w, "bad or missing bearer token", http.StatusUnauthorized)
 			return
 		}
+	}
+	if req.Method == http.MethodGet {
+		r.serveRead(w, req)
+		return
 	}
 	body, err := io.ReadAll(io.LimitReader(req.Body, MaxBody+1))
 	if err != nil {
@@ -164,6 +169,57 @@ func (r *Receiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusMultiStatus)
 	}
 	json.NewEncoder(w).Encode(resp)
+}
+
+// serveRead answers GET ?source=S&type=GLOB...: the stored events of
+// that source whose type matches a glob (short or qualified), as a
+// CloudEvents batch. adc fact sync reads fact history this way.
+func (r *Receiver) serveRead(w http.ResponseWriter, req *http.Request) {
+	src := req.URL.Query().Get("source")
+	if src == "" {
+		http.Error(w, "source is required", http.StatusBadRequest)
+		return
+	}
+	globs := req.URL.Query()["type"]
+	r.mu.Lock()
+	raw, err := os.ReadFile(r.Out)
+	r.mu.Unlock()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	var buf bytes.Buffer
+	buf.WriteByte('[')
+	n := 0
+	for _, line := range bytes.Split(raw, []byte("\n")) {
+		var e event.Event
+		if len(bytes.TrimSpace(line)) == 0 || json.Unmarshal(line, &e) != nil || e.Source != src {
+			continue
+		}
+		if len(globs) > 0 && !matchAny(globs, e.Type) {
+			continue
+		}
+		if n > 0 {
+			buf.WriteByte(',')
+		}
+		buf.Write(bytes.TrimSpace(line))
+		n++
+	}
+	buf.WriteByte(']')
+	w.Header().Set("Content-Type", sink.BatchContentType)
+	w.Write(buf.Bytes())
+}
+
+func matchAny(globs []string, typ string) bool {
+	for _, g := range globs {
+		if ok, _ := path.Match(g, typ); ok {
+			return true
+		}
+		if ok, _ := path.Match(g, event.ShortType(typ)); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func appendSync(path string, b []byte) error {

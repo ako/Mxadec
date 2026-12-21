@@ -185,4 +185,10 @@ key = "source"                # sent as ?key=, so the lake partitions by project
 #                             # default for http); "full" sends them. Facts are
 #                             # always sent whole.
 # types = ["fact.*", "session.*"]
+# Read other clones' facts back, so fact ids continue after theirs
+# (adc fact sync; also before adding facts and when a session starts).
+# The lake needs lake/duckgraphlake/adc_views.sql; a token that may read
+# only trace.fact_log is enough for sync_auth.
+# sync = "duckgraphlake"
+# sync_auth = "file:/path/to/read-token"   # default: auth
 `

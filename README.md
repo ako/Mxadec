@@ -52,9 +52,10 @@ adc status
 | `adc validate [file\|-] [--strict]` | With no file, checks `.adc.toml` (including inline secrets) and every outbox event. With a file, checks each JSONL envelope. |
 | `adc tail [--type fact.*] [-n 10] [--follow=false] [--format short]` | Prints outbox events as they arrive. |
 | `adc fact add\|batch\|link\|unlink\|set\|show\|list\|types` | Records and reads facts. See [Traceability](#traceability-facts-agents-record). |
+| `adc fact sync [--sink NAME]` | Reads other clones' facts from the lake, so ids continue after theirs. See [Fact ids across clones](#fact-ids-across-clones-adc-fact-sync). |
 | `adc install claude-code [--project]` / `adc uninstall claude-code` | Adds (or removes) the `adc-facts` skill and the session hooks in `~/.claude/` (or this repository's `.claude/`). Other hooks stay as they are, and a backup of `settings.json` is kept. |
 | `adc hook claude-code` | Run by the hooks: records a `session.*` event from the hook's JSON. It never fails the agent and prints nothing on stdout. |
-| `adc receive --out lake.jsonl [--auth env:VAR] [--hmac env:VAR]` | Runs the reference HTTP receiver. |
+| `adc receive --out lake.jsonl [--auth env:VAR] [--hmac env:VAR]` | Runs the reference HTTP receiver. `GET ?source=S&type=fact.*` returns stored events, which `sync = "adc"` reads. |
 | `adc init [--source URI]` | Writes a starter `.adc.toml`. |
 | `adc init --user --lake URL` | Writes the user config, which applies in every repository. |
 | `adc ship --background` | Starts a detached `ship --once --quiet` and returns at once. |
@@ -95,6 +96,25 @@ adc fact show REQ-001               # its links, and what links to it
 ```
 
 Each change is one event: `fact.added` (the whole fact), `fact.changed` (`{"status":{"from","to"}}`, title, body, tags, anchors), `fact.linked` and `fact.unlinked`. Types, statuses, relations and link targets are checked before anything is written. A fact book next to the outbox (`<git dir>/adc/facts.json`) allocates ids and checks links without asking the lake. It is shared by every worktree of the clone, and `adc import` of `facts.py` history seeds it.
+
+### Fact ids across clones: `adc fact sync`
+
+Two people's clones of one repository each have their own book. With `sync` set on the lake's sink, `adc fact sync` reads the project's fact history back from the lake and applies the other clones' events, so ids continue after theirs and their facts can be linked to:
+
+```toml
+[[sink]]
+name = "lake"
+kind = "http"
+url = "https://lake.example.com/events/adc"
+auth = "file:~/.config/adc/lake-token"
+sync = "duckgraphlake"                       # SQL over trace.fact_log; "adc" reads adc receive
+sync_auth = "file:~/.config/adc/read-token"  # default: auth
+```
+
+- **It runs on its own.** `adc fact add` and `batch` sync first when the last try is over 10 minutes old, waiting at most 5 seconds. A failed sync only warns: the fact is still recorded. The Claude Code `SessionStart` hook also syncs in the background. `--no-sync` skips it.
+- **duckgraphlake:** sync posts one SELECT on `trace.fact_log` to `/api/sql` (the sink's host, or `sync_url`). A token scoped to read only that view is enough: `[[scopes]] read = ["trace.fact_log"]`. Run [`adc_views.sql`](lake/duckgraphlake/adc_views.sql) as the lake's `--init` script, because views made over SQL don't survive a restart.
+- **Conflicts:** two clones can still allocate one id between syncs, for example while offline. When another clone used an id for a different fact, sync keeps the fact here, leaves that clone's events about the id out, and lists the clash (`adc fact sync` prints every known one). From then on, it takes changes to that id only from the clone that added the fact kept here. In the lake, `trace.conflicts` shows the same clash.
+- **Ordering:** changes from other clones are applied in time order. A change older than what the book shows doesn't undo it.
 
 The `adc-facts` skill that `adc install claude-code` writes teaches agents when to record what: the reading of a prompt or PRD at the start, components as they are built, tests as they are written and run. Its example is tested (`TestSkillExampleWorks`).
 
@@ -268,7 +288,7 @@ Four things to know:
 
 ### Traceability in the lake
 
-[`lake/duckgraphlake/adc_views.sql`](lake/duckgraphlake/adc_views.sql) builds views in schema `trace` over `local__adc`. Apply it with `psql -h <lake> -p 5433 -U dev lake -f adc_views.sql` once the topic has events.
+[`lake/duckgraphlake/adc_views.sql`](lake/duckgraphlake/adc_views.sql) builds views in schema `trace` over `local__adc`. Run it as the lake's init script (`duckgraphlake --init adc_views.sql …`), because views made over SQL don't survive a restart. On a running lake, `psql -h <lake> -p 5433 -U dev lake -f adc_views.sql` applies it once the topic has events.
 
 | View | What it holds |
 | --- | --- |
@@ -278,7 +298,8 @@ Four things to know:
 | `trace.requirement_trace` | Per requirement and rule: the agent's interpretation, sources, personas, constraining rules, components, tests and their status, `implemented`, `tested`, and a `trace_state` |
 | `trace.coverage` | Per project: active, implemented, implemented and tested, failing, untested, security rules |
 | `trace.sessions` | Agent sessions: agent, branch, prompts, facts recorded |
-| `trace.conflicts` | One id added with different titles by two clones of a project (see the open questions) |
+| `trace.conflicts` | One id added with different titles by two clones of a project (see [`adc fact sync`](#fact-ids-across-clones-adc-fact-sync)) |
+| `trace.fact_log` | What `adc fact sync` reads: a project's fact events |
 
 ```sql
 SELECT project, id, title, trace_state, components, tests
@@ -359,4 +380,4 @@ e, err := c.Emit("gate.passed", map[string]any{"kind": "verify", "errors": 0},
 - **Default classification** is `internal`. Shipping is never refused for a missing label.
 - **Session id outside Claude Code**: set `ADC_SESSION` (for CI, the run id is a good choice). Otherwise it is left empty.
 - **Kafka** waits for phase 4. Use HTTP first, as the proposal recommends.
-- **Fact ids across clones.** The fact book is per clone, so it is shared by worktrees but not between two people's clones of one repository. Each clone counts from REQ-001, and `trace.conflicts` shows where two clones added different facts under one id. Seeding the book from a tracked log (`adc import`) avoids this today; a lasting fix is still open.
+- **Fact ids across clones** are coordinated through the lake by [`adc fact sync`](#fact-ids-across-clones-adc-fact-sync). It narrows the window for a clash to the time between syncs but doesn't close it. Two clones that both add facts offline can still pick the same id; sync reports that, and nothing yet renumbers a fact.

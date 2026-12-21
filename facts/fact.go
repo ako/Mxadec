@@ -94,12 +94,33 @@ func Now() string { return time.Now().UTC().Truncate(time.Second).Format(time.RF
 // outbox; the lake holds the full history.
 type Book struct {
 	Facts map[string]*Fact `json:"facts"`
-	path  string
+	// Origin is the outbox stream that added each fact: this clone's, or
+	// another clone's whose history "adc fact sync" read from the lake.
+	Origin map[string]string `json:"origin,omitempty"`
+	// Synced is, per other clone's stream, the highest seq applied.
+	Synced map[string]int64 `json:"synced,omitempty"`
+	// Conflicts are ids another clone used for a different fact, keyed
+	// "<stream>|<id>". That clone's events about the id are not applied.
+	Conflicts map[string]Conflict `json:"conflicts,omitempty"`
+	// LastSync is when a sync last succeeded; SyncTried when one was last tried.
+	LastSync  string `json:"last_sync,omitempty"`
+	SyncTried string `json:"sync_tried,omitempty"`
+	path      string
+}
+
+// Conflict is an id two clones used for different facts.
+type Conflict struct {
+	ID     string `json:"id"`
+	Stream string `json:"stream"` // the other clone's stream
+	Theirs string `json:"theirs"` // their title
+	Ours   string `json:"ours"`   // the title here
+	At     string `json:"at"`     // when they added it
 }
 
 // LoadBook reads the book at path; a missing file is an empty book.
 func LoadBook(path string) (*Book, error) {
-	b := &Book{Facts: map[string]*Fact{}, path: path}
+	b := &Book{path: path}
+	b.init()
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return b, nil
@@ -110,10 +131,23 @@ func LoadBook(path string) (*Book, error) {
 	if err := json.Unmarshal(raw, b); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	b.init()
+	return b, nil
+}
+
+func (b *Book) init() {
 	if b.Facts == nil {
 		b.Facts = map[string]*Fact{}
 	}
-	return b, nil
+	if b.Origin == nil {
+		b.Origin = map[string]string{}
+	}
+	if b.Synced == nil {
+		b.Synced = map[string]int64{}
+	}
+	if b.Conflicts == nil {
+		b.Conflicts = map[string]Conflict{}
+	}
 }
 
 // Save writes the book atomically.

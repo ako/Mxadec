@@ -144,6 +144,7 @@ func (c *Client) AddFacts(specs []FactSpec, o Options) ([]*facts.Fact, error) {
 			f := &facts.Fact{ID: id, Type: s.Type, Title: s.Title, Status: s.Status, Created: now, Updated: now,
 				Links: []facts.Link{}, Body: s.Body, Source: s.Source, Tags: uniqSorted(s.Tags), Anchors: uniq(s.Anchors)}
 			b.Facts[id] = f // reserve, so the next allocation moves on
+			b.Origin[id] = c.Outbox.Stream
 			if s.Alias != "" {
 				alias["@"+strings.TrimPrefix(s.Alias, "@")] = id
 			}
@@ -308,6 +309,9 @@ func (c *Client) foldIntoBook(evs []*event.Event) error {
 			}
 			if err := b.Apply(kind, e.Subject, data); err != nil {
 				return nil, fmt.Errorf("%s %s: %w", kind, e.Subject, err)
+			}
+			if kind == facts.TypeAdded && e.Subject != "" {
+				b.Origin[e.Subject] = c.Outbox.Stream
 			}
 		}
 		return nil, nil

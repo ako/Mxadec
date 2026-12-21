@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -15,6 +16,8 @@ import (
 	"github.com/ako/mxadec/internal/ids"
 	"github.com/ako/mxadec/redact"
 )
+
+var viewRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$`)
 
 // FileName is the configuration file looked up from the working directory upwards.
 const FileName = ".adc.toml"
@@ -101,6 +104,15 @@ type Sink struct {
 	// text under data.content of session events is left out. Default full
 	// for file sinks, metadata for http and kafka. Facts are always whole.
 	Content string `toml:"content"`
+
+	// Sync makes "adc fact sync" read the project's fact history back from
+	// this sink, so fact ids continue after every clone's: "duckgraphlake"
+	// (SQL over the trace.fact_log view) or "adc" (GET on the sink's URL,
+	// as adc receive serves it).
+	Sync     string `toml:"sync"`
+	SyncURL  string `toml:"sync_url"`  // default: the lake's /api/sql, or the sink's url
+	SyncAuth string `toml:"sync_auth"` // default: auth
+	SyncView string `toml:"sync_view"` // duckgraphlake: default trace.fact_log
 
 	// FromUser marks a sink defined in the user config.
 	FromUser bool `toml:"-"`
@@ -232,6 +244,9 @@ func (c *Config) applyDefaults() {
 			if s.TimeoutS == 0 {
 				s.TimeoutS = 30
 			}
+			if s.Sync == "duckgraphlake" && s.SyncView == "" {
+				s.SyncView = "trace.fact_log"
+			}
 		case "kafka":
 			if s.Key == "" {
 				s.Key = "source"
@@ -276,6 +291,9 @@ func (c *Config) Check() error {
 				add("%s: name must not contain slashes or spaces", where)
 			}
 		}
+		if s.Kind != "http" && (s.Sync != "" || s.SyncURL != "" || s.SyncAuth != "" || s.SyncView != "") {
+			add("%s: sync settings apply to http sinks only", where)
+		}
 		if s.Content != "full" && s.Content != "metadata" {
 			add("%s: content %q must be full or metadata", where, s.Content)
 		}
@@ -300,7 +318,13 @@ func (c *Config) Check() error {
 			if s.Key != "" && s.Key != "source" {
 				add("%s: key %q must be source (sent as ?key=, e.g. for duckgraphlake's /events endpoint) or unset", where, s.Key)
 			}
-			for k, v := range map[string]string{"auth": s.Auth, "hmac": s.HMAC} {
+			if s.Sync != "" && s.Sync != "duckgraphlake" && s.Sync != "adc" {
+				add("%s: sync %q must be duckgraphlake or adc", where, s.Sync)
+			}
+			if s.SyncView != "" && !viewRe.MatchString(s.SyncView) {
+				add("%s: sync_view %q must be a [schema.]name", where, s.SyncView)
+			}
+			for k, v := range map[string]string{"auth": s.Auth, "hmac": s.HMAC, "sync_auth": s.SyncAuth} {
 				if v != "" && !ValidSecretRef(v) {
 					add("%s: %s must reference the secret as env:NAME or file:PATH, never hold it itself", where, k)
 				}

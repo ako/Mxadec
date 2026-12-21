@@ -106,12 +106,23 @@ func hookClaude(env Env, cfgPath string, shipAfter bool) error {
 	if shipAfter && (h.HookEventName == "Stop" || h.HookEventName == "SessionEnd" || h.HookEventName == "SubagentStop") {
 		return shipInBackground(dir, cfgPath)
 	}
+	if h.HookEventName == "SessionStart" {
+		// Learn other clones' fact ids before the agent records any.
+		if s, _ := c.SyncSink(""); s != nil {
+			return runInBackground(dir, cfgPath, "fact", "sync", "--quiet")
+		}
+	}
 	return nil
 }
 
 // shipInBackground starts "adc ship --once --quiet" detached, so a hook
 // returns at once and the agent never waits on the network.
 func shipInBackground(dir, cfgPath string) error {
+	return runInBackground(dir, cfgPath, "ship", "--once", "--quiet")
+}
+
+// runInBackground starts "adc <args>" detached and returns at once.
+func runInBackground(dir, cfgPath string, args ...string) error {
 	if os.Getenv("ADC_NO_BACKGROUND") != "" {
 		return nil
 	}
@@ -119,7 +130,6 @@ func shipInBackground(dir, cfgPath string) error {
 	if err != nil {
 		return err
 	}
-	args := []string{"ship", "--once", "--quiet"}
 	if cfgPath != "" {
 		args = append(args, "--config", cfgPath)
 	}

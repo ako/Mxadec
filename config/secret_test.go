@@ -88,3 +88,26 @@ path = "events.jsonl"
 		t.Fatal("inline secret accepted")
 	}
 }
+
+func TestSyncSettings(t *testing.T) {
+	dir := t.TempDir()
+	load := func(sink string) (*Config, error) {
+		p := filepath.Join(dir, FileName)
+		os.WriteFile(p, []byte("[project]\nsource = \"adc://github.com/acme/billing\"\n[[sink]]\nname = \"lake\"\n"+sink), 0o644)
+		return Load(p)
+	}
+	c, err := load("kind = \"http\"\nurl = \"https://l/events/adc\"\nsync = \"duckgraphlake\"\nsync_auth = \"file:~/t\"\n")
+	if err != nil || c.Sinks[0].SyncView != "trace.fact_log" {
+		t.Fatalf("%v %+v", err, c)
+	}
+	for _, bad := range []string{
+		"kind = \"file\"\npath = \"x\"\nsync = \"adc\"\n",
+		"kind = \"http\"\nurl = \"https://l\"\nsync = \"kafka\"\n",
+		"kind = \"http\"\nurl = \"https://l\"\nsync = \"duckgraphlake\"\nsync_view = \"x; drop table y\"\n",
+		"kind = \"http\"\nurl = \"https://l\"\nsync = \"adc\"\nsync_auth = \"plain-token-value\"\n",
+	} {
+		if _, err := load(bad); err == nil {
+			t.Fatalf("accepted:\n%s", bad)
+		}
+	}
+}
